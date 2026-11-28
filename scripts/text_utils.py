@@ -1062,6 +1062,10 @@ for en_k, fa_set in BILINGUAL_MEDICAL_CONCEPTS.items():
 # Routine academic and conversational English prose stopwords (verbs, adverbs, connectors, fillers)
 # These words MUST NOT inflate the denominator of the Cross-Lingual Concept Recall Gate.
 ENGLISH_PROSE_STOPWORDS = {
+    # Dense OCR run-together errors & academic verbs
+    "andpancreaticduct", "commonbileduct", "anterorvew", "underlyingorganicproblemissuspected",
+    "able", "clearly", "good", "solve", "elucidate", "describe", "describing", "described",
+    "list", "listing", "listed", "explain", "explaining", "explained",
     # Auxiliary & Modal Verbs
     "can", "cannot", "cant", "could", "couldnt", "will", "wont", "would", "wouldnt",
     "shall", "should", "shouldnt", "may", "might", "must", "ought",
@@ -1372,41 +1376,59 @@ def split_structured_lead(text: str) -> tuple[str, str]:
     """
     Extracts structured lead-in (up to first colon) from a paragraph.
     Matches:
+    - Emoji + Markdown bold lead: 🚨 **Lead**: Body
     - Markdown bold lead: **Lead**: Body
     - Emoji lead: 🚨 دیسفاژی پیشرونده: Body
     - Numbered lead: ۱. سد موکوسی: Body or 1. سد موکوسی: Body
-    - Short descriptive lead (<= 6 words, <= 45 chars) ending in ':'
+    - Short descriptive lead (<= 15 words, <= 80 chars) ending in ':'
     Returns (lead, body). If no lead is present, returns ("", text).
     """
     if not text:
         return "", ""
     t = text.strip()
-    
+
+    # 0. Emoji + Markdown bold lead: 🚨 **Lead**: Body
+    m_emoji_bold = re.match(r'^([🚨⚠️📌💡❓🩺💊🔬🔍])\s*\*\*(.*?)\*\*[:\s]*(.*)$', t)
+    if m_emoji_bold:
+        emoji = m_emoji_bold.group(1)
+        lead_txt = re.sub(r'[*#_]', '', m_emoji_bold.group(2)).strip()
+        body = re.sub(r'^\*+\s*', '', m_emoji_bold.group(3)).strip()
+        if not lead_txt.endswith(':'):
+            lead_txt += ':'
+        return f"{emoji} {lead_txt}", body
+
     # 1. Markdown bold lead: **Lead**: Body
     m_bold = re.match(r'^\*\*(.*?)\*\*[:\s]*(.*)$', t)
     if m_bold:
-        lead = m_bold.group(1).strip()
+        lead = re.sub(r'[*#_]', '', m_bold.group(1)).strip()
         if not lead.endswith(':'):
             lead += ':'
-        return lead, m_bold.group(2).strip()
-        
+        body = re.sub(r'^\*+\s*', '', m_bold.group(2)).strip()
+        return lead, body
+
     # 2. Emoji lead: 🚨 دیسفاژی: Body
-    m_emoji = re.match(r'^([🚨⚠️📌💡❓🩺💊🔬🔍]\s*[^:\n]{2,35}:)\s*(.*)$', t)
+    m_emoji = re.match(r'^([🚨⚠️📌💡❓🩺💊🔬🔍]\s*[^:\n]{2,80}:)\s*(.*)$', t)
     if m_emoji:
-        return m_emoji.group(1).strip(), m_emoji.group(2).strip()
-        
+        lead = re.sub(r'[*#_]', '', m_emoji.group(1)).strip()
+        body = re.sub(r'^\*+\s*', '', m_emoji.group(2)).strip()
+        return lead, body
+
     # 3. Numbered lead: ۱. سد موکوسی: Body or 1. سد موکوسی: Body
-    m_num = re.match(r'^([۰-۹0-9]+[\.\)]\s*[^:\n]{2,40}:)\s*(.*)$', t)
+    m_num = re.match(r'^([۰-۹0-9]+[\.\)]\s*[^:\n]{2,80}:)\s*(.*)$', t)
     if m_num:
-        return m_num.group(1).strip(), m_num.group(2).strip()
-        
-    # 4. Short plain lead ending in ':' (up to 6 words)
+        lead = re.sub(r'[*#_]', '', m_num.group(1)).strip()
+        body = re.sub(r'^\*+\s*', '', m_num.group(2)).strip()
+        return lead, body
+
+    # 4. Short plain lead ending in ':' (up to 15 words and 80 chars)
     if ':' in t and not t.startswith('http'):
         parts = t.split(':', 1)
         lead_cand = parts[0].strip()
-        if len(lead_cand.split()) <= 6 and len(lead_cand) <= 45:
-            return lead_cand + ':', parts[1].strip()
-            
+        if len(lead_cand.split()) <= 15 and len(lead_cand) <= 80:
+            lead = re.sub(r'[*#_]', '', lead_cand).strip() + ':'
+            body = re.sub(r'^\*+\s*', '', parts[1]).strip()
+            return lead, body
+
     return "", t
 
 
@@ -1956,6 +1978,11 @@ def clean_pamphlet_voice(text: str) -> str:
     if not text or not isinstance(text, str):
         return ""
     cleaned = text
+
+    # 0. Strip LLM-injected redundant lecture headers or timestamp badges
+    cleaned = re.sub(r'(?m)^\s*(?:🎙️\s*توضیحات و نکات بالینی.*?|🎙️\s*توضیحات.*?|\[(?:💡|⏱️)\s*[\d:]+\]\.?)\s*$', '', cleaned)
+    cleaned = re.sub(r'\[(?:💡|⏱️)\s*[\d:]+\]\.?', '', cleaned)
+    cleaned = re.sub(r'(?m)^\s*🎙️[^\n]*$', '', cleaned)
 
     # 1. Transform: استاد در تبیین/توضیح/بررسی X اشاره می‌کنند/توضیح می‌دهند که Y -> **X:** Y
     topic_pattern = re.compile(

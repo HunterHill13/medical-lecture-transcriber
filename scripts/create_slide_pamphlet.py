@@ -1,3 +1,6 @@
+def to_persian_num(n) -> str:
+    return str(n).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+
 #!/usr/bin/env python3
 """
 create_slide_pamphlet.py: Builds a modern, publication-grade Persian medical
@@ -334,10 +337,22 @@ def add_numbered_p(doc, num, body, num_color=(0x78, 0x28, 0x1F)):
     p = doc.add_paragraph()
     set_p_rtl(p, space_before=2, space_after=2, align_justify=True)
     clean_body = clean_markdown_text(body).strip()
+
+    # Prioritize markdown bold lead: **Lead**: Body
+    m_bold = re.match(r'^\*\*(.*?)\*\*[:\s]*(.*)$', clean_body)
+    if m_bold:
+        lead_cand = clean_markdown_text(m_bold.group(1)).strip()
+        if not lead_cand.endswith(':'):
+            lead_cand += ':'
+        add_r(p, f"{num}. {lead_cand} ", font_name="Dubai", size_pt=11, bold=True, color_rgb=num_color)
+        add_formatted_bidi_text(p, m_bold.group(2).strip(), font_name="Dubai", size_pt=11, color_rgb=(0x26, 0x26, 0x26))
+        return p
+
     if ":" in clean_body and not clean_body.startswith("http"):
         parts = clean_body.split(":", 1)
         lead_cand = parts[0].strip()
-        if len(lead_cand.split()) <= 6 and len(lead_cand) <= 45:
+        # Support medical Persian titles up to 15 words and 80 characters
+        if len(lead_cand.split()) <= 15 and len(lead_cand) <= 80:
             add_r(p, f"{num}. {lead_cand}: ", font_name="Dubai", size_pt=11, bold=True, color_rgb=num_color)
             add_formatted_bidi_text(p, parts[1].strip(), font_name="Dubai", size_pt=11, color_rgb=(0x26, 0x26, 0x26))
             return p
@@ -986,20 +1001,26 @@ def add_spoken_lecture(doc, spoken_text, audio_time=None):
     with intelligent markdown parsing, header sanitization, bullet recognition, and smooth justification."""
     if not spoken_text or not str(spoken_text).strip():
         return
-        
+
+    # Strip any embedded duplicate lecture headers or timestamp artifacts injected by LLM
+    spoken_text = re.sub(r'(?m)^\s*(?:🎙️\s*توضیحات و نکات بالینی.*?|🎙️\s*توضیحات.*?|\[(?:💡|⏱️)\s*[\d:]+\]\.?)\s*$', '', spoken_text)
+    spoken_text = re.sub(r'\[(?:💡|⏱️)\s*[\d:]+\]\.?', '', spoken_text)
+    spoken_text = re.sub(r'(?m)^\s*🎙️[^\n]*$', '', spoken_text)
+
     # Clean routine English dictionary translation parentheses from lecture audio narrative
     spoken_text = clean_pamphlet_voice(clean_lecture_parentheses(spoken_text))
     if not spoken_text.strip():
         return
-        
+
     p_h = doc.add_paragraph()
     set_p_rtl(p_h, space_before=8, space_after=2)
     add_r(p_h, "🎙️ توضیحات و نکات بالینی استاد: ", font_name="Dubai", size_pt=10.5, bold=True, color_rgb=(0x1E, 0x84, 0x49))
     if audio_time:
         start_t = extract_start_timestamp(audio_time) or audio_time
         add_r(p_h, f"[⏱️{start_t}]", font_name="Dubai", size_pt=10, bold=True, color_rgb=(0xD3, 0x54, 0x00))
-        
+
     blocks = parse_markdown_blocks(spoken_text)
+    current_item_num = 1
     for block in blocks:
         b_type = block.get("type")
         if b_type == "heading":
@@ -1007,14 +1028,18 @@ def add_spoken_lecture(doc, spoken_text, audio_time=None):
         elif b_type == "bullet":
             add_bullet_p(doc, block.get("lead", ""), block.get("text", ""), lead_color=(0x1E, 0x84, 0x49))
         elif b_type == "numbered":
-            add_numbered_p(doc, block.get("num", "1"), block.get("text", ""), num_color=(0x1E, 0x84, 0x49))
+            add_numbered_p(doc, to_persian_num(current_item_num), block.get("text", ""), num_color=(0x1E, 0x84, 0x49))
+            current_item_num += 1
         elif b_type == "paragraph":
             p_text = block.get("text", "")
             lead, body = split_structured_lead(p_text)
             p = doc.add_paragraph()
             set_p_rtl(p, space_before=2.5, space_after=3.5, align_justify=True)
             if lead:
-                add_r(p, lead + " ", font_name="Dubai", size_pt=11, bold=True, color_rgb=(0x1E, 0x84, 0x49))
+                clean_l = clean_markdown_text(lead).strip()
+                if clean_l and not clean_l.endswith(':'):
+                    clean_l += ':'
+                add_r(p, clean_l + " ", font_name="Dubai", size_pt=11, bold=True, color_rgb=(0x1E, 0x84, 0x49))
                 add_formatted_bidi_text(p, body, font_name="Dubai", size_pt=11, color_rgb=(0x26, 0x26, 0x26))
             else:
                 add_formatted_bidi_text(p, p_text, font_name="Dubai", size_pt=11, color_rgb=(0x26, 0x26, 0x26))

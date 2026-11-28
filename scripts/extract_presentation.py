@@ -229,47 +229,53 @@ def render_pptx_slides_to_images(pptx_path: str, img_dir: str) -> bool:
     return False
 
 TABLE_INDICATOR_KEYWORDS = {
-    "table", "classification", "causes", "cause", "differential", "diagnosis",
-    "criteria", "staging", "grading", "summary", "features", "comparison",
-    "overview", "protocol", "guideline", "care", "comprehensive",
-    "جدول", "طبقه‌بندی", "طبقه بندی", "تشخیص", "افتراقی", "علل", "معیارها",
-    "معیار", "گرید", "درجه‌بندی", "درجه بندی", "مراقبت", "راهنما", "دستورالعمل", "پایش"
+    "table", "classification", "criteria", "staging", "grading",
+    "comparison", "جدول", "طبقه‌بندی", "طبقه بندی", "معیارها",
+    "معیار", "گرید", "درجه‌بندی", "درجه بندی"
 }
 
 def detect_image_table(title: str, text_lines: list, ocr_lines: list, has_images: bool) -> bool:
     """
     Multi-layered detector for image-based tables (screenshots of textbook tables/classifications).
-    Combines indicator keywords, enumeration patterns (I., II., A., B., 1., 2.), and OCR structural density.
+    Combines indicator keywords, Roman numeral classifications (I., II., III.), cell delimiters,
+    and multi-column spacing, while strictly preventing standard bulleted lists (1., 2., 3., •)
+    from being misclassified as tables.
     """
     if not has_images and not ocr_lines:
         return False
     combined_text = (str(title) + " " + " ".join(text_lines) + " " + " ".join(ocr_lines)).lower()
-    
-    # 0. Direct table reference pattern (e.g. Table 404-1, جدول ۴۰۴-۱)
-    if has_images and (re.search(r'(?:table\s*[\d\-]+|جدول\s*[\d\-\u06F0-\u06F9]+)', combined_text) or "جدول" in combined_text):
+
+    # 0. Direct table reference pattern (e.g. Table 404-1, جدول ۴۰۴-۱, Table 15-3)
+    if has_images and (re.search(r'\b(?:table\s*[\d\-]+|جدول\s*[\d\-\u06F0-\u06F9]+)\b', combined_text) or "جدول" in combined_text):
         return True
 
-    # 1. Keyword check in title or text
-    has_keyword = any(kw in combined_text for kw in TABLE_INDICATOR_KEYWORDS)
-    
-    # 2. Structural enumeration pattern (I., II., III., A., B., C., 1., 2., bullets)
-    enum_pattern_count = 0
+    # 1. Delimiters or multi-column alignment (| or \t or 4+ spaces between words)
+    multi_col_rows = 0
     for l in ocr_lines:
         ls = l.strip()
-        if any(ls.startswith(prefix) for prefix in ("I.", "II.", "III.", "IV.", "V.", "VI.", "A.", "B.", "C.", "D.", "E.", "1.", "2.", "3.", "4.", "5.", "•", "-", "—")):
-            enum_pattern_count += 1
-            
-    # 3. Delimiters or multiple aligned rows
-    has_delimiters = any("|" in l or "\t" in l for l in ocr_lines)
-    
-    # If keyword present and OCR shows structured content (>= 3 lines or enum pattern)
-    if has_keyword and (len(ocr_lines) >= 3 or enum_pattern_count >= 2):
+        if "|" in ls or "\t" in ls:
+            multi_col_rows += 1
+        elif re.search(r'\S+\s{4,}\S+', ls):
+            multi_col_rows += 1
+
+    if multi_col_rows >= 2 and len(ocr_lines) >= 3:
         return True
-        
-    # If strong structural pattern in OCR regardless of title
-    if enum_pattern_count >= 3 or has_delimiters or len(ocr_lines) >= 6:
+
+    # 2. Check Roman numerals pattern (I., II., III., IV.) typically used in Harrison classification tables
+    roman_count = 0
+    for l in ocr_lines:
+        ls = l.strip()
+        if any(ls.startswith(prefix) for prefix in ("I.", "II.", "III.", "IV.", "V.", "VI.", "VII.", "VIII.")):
+            roman_count += 1
+
+    has_table_kw = any(kw in combined_text for kw in TABLE_INDICATOR_KEYWORDS)
+    if has_table_kw and roman_count >= 2:
         return True
-        
+
+    # 3. Specific table keywords with multi-column alignment
+    if has_table_kw and multi_col_rows >= 1 and len(ocr_lines) >= 3:
+        return True
+
     return False
 
 def extract_pptx(pptx_path, img_dir=None):

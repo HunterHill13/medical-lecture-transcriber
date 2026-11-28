@@ -175,3 +175,102 @@ def test_redundant_slide_spoken_overlap_gate_detects_unpruned_paraphrase():
     issue = check_redundant_slide_spoken_overlap(slide)
     assert issue is not None, "Expected REDUNDANT_SLIDE_SPOKEN_OVERLAP warning/error"
     assert issue.get("type") == "REDUNDANT_SLIDE_SPOKEN_OVERLAP"
+
+
+def test_add_spoken_lecture_enforces_sequential_numbering_starting_at_one():
+    """
+    Regression Test (Bug 1):
+    Verifies that add_spoken_lecture normalizes numbered list items to start
+    sequentially from 1 (or ۱) on every slide, even if the raw lecture text started
+    at 2, 3, or 4 due to conversational preamble trimming.
+    """
+    from docx import Document
+    from create_slide_pamphlet import add_spoken_lecture
+
+    doc = Document()
+    spoken_raw = (
+        "۲. نکته اول بالینی: شروع درمان در فاز اول\n\n"
+        "۳. نکته دوم بالینی: ادامه پایش آزمایشگاهی"
+    )
+    add_spoken_lecture(doc, spoken_raw)
+
+    numbered_paras = [p.text for p in doc.paragraphs if p.text.strip() and not p.text.startswith("🎙️")]
+    assert len(numbered_paras) == 2
+    assert numbered_paras[0].startswith(("1.", "۱.")), f"First numbered item must start at 1 or ۱, got: {numbered_paras[0]!r}"
+    assert numbered_paras[1].startswith(("2.", "۲.")), f"Second numbered item must start at 2 or ۲, got: {numbered_paras[1]!r}"
+
+
+def test_split_structured_lead_and_add_numbered_p_support_long_medical_leads():
+    """
+    Regression Test (Bug 2):
+    Verifies that split_structured_lead and add_numbered_p recognize long medical Persian leads
+    (up to 15 words and 80 chars) and prioritize markdown bold leads without dropping into plain body text.
+    """
+    from text_utils import split_structured_lead
+
+    # 7 words lead
+    lead1, body1 = split_structured_lead("تلاقی مجرای سیستیک و تقسیم‌بندی CHD و CBD: مجرا در این ناحیه به دو شاخه اصلی تقسیم می‌شود.")
+    assert lead1 == "تلاقی مجرای سیستیک و تقسیم‌بندی CHD و CBD:", f"Failed to extract 7-word lead, got: {lead1!r}"
+
+    # 8 words, 62 chars lead
+    lead2, body2 = split_structured_lead("قانون زرین مدیریت انتظاری در سنگ‌های بی‌علامت (Watchful Waiting): در اغلب بیماران جراحی نیاز نیست.")
+    assert lead2 == "قانون زرین مدیریت انتظاری در سنگ‌های بی‌علامت (Watchful Waiting):", f"Failed to extract 8-word lead, got: {lead2!r}"
+
+
+def test_split_structured_lead_handles_emoji_bold_without_leaking_asterisks():
+    """
+    Regression Test (Bug 3):
+    Verifies that emoji + markdown bold patterns (🚨 **Title**: Body) do not leak
+    raw asterisks into lead or body.
+    """
+    from text_utils import split_structured_lead
+
+    raw = "🚨 **قانون حیاتی ایسکمی مزانتریک:** در هر بیمار با درد شدید شکم و عدم تطابق با معاینه بالینی باید شک کرد."
+    lead, body = split_structured_lead(raw)
+
+    assert "*" not in lead, f"Raw asterisks leaked into lead: {lead!r}"
+    assert "*" not in body, f"Raw asterisks leaked into body: {body!r}"
+    assert lead.startswith("🚨"), f"Emoji must be preserved in lead: {lead!r}"
+    assert "قانون حیاتی ایسکمی مزانتریک" in lead
+
+
+def test_add_spoken_lecture_strips_duplicate_llm_injected_headers():
+    """
+    Regression Test (Bug 4):
+    Verifies that add_spoken_lecture strips duplicate LLM-injected lecture headers
+    and timestamp badges (e.g. 🎙️ توضیحات... [💡 10:15]) so only a single official header is rendered.
+    """
+    from docx import Document
+    from create_slide_pamphlet import add_spoken_lecture
+
+    doc = Document()
+    raw = (
+        "🎙️ توضیحات و نکات بالینی: [💡 10:15]\n"
+        "این بیماری یکی از شایع‌ترین علل درد حاد شکم است."
+    )
+    add_spoken_lecture(doc, raw, audio_time="10:15")
+
+    headers = [p.text for p in doc.paragraphs if "🎙️" in p.text]
+    assert len(headers) == 1, f"Expected exactly 1 lecture header, got {len(headers)}: {headers}"
+    assert "💡" not in "".join(p.text for p in doc.paragraphs)
+
+
+def test_detect_image_table_does_not_falsely_flag_numbered_bullet_images():
+    """
+    Regression Test (Bug 5):
+    Verifies that detect_image_table does not falsely classify a standard 3-bullet
+    text or objectives slide image as an image-table.
+    """
+    from extract_presentation import detect_image_table
+
+    is_table = detect_image_table(
+        title="OBJECTIVES",
+        text_lines=[],
+        ocr_lines=[
+            "1. Describe diffuse abdominal pain",
+            "2. List differential diagnoses",
+            "3. Explain physical findings"
+        ],
+        has_images=True
+    )
+    assert is_table is False, "Numbered list in image must NOT be falsely flagged as a table"
