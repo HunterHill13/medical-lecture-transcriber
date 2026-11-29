@@ -73,7 +73,7 @@ def compute_chunk_ranges(total_sec: float, chunk_len: int = DEFAULT_CHUNK_LENGTH
         
     return ranges
 
-def chunk_audio(input_file, output_dir, chunk_len=540, overlap=10, bitrate="48k", explicit_duration=None):
+def chunk_audio(input_file, output_dir, chunk_len=540, overlap=10, bitrate="32k", explicit_duration=None):
     os.makedirs(output_dir, exist_ok=True)
     total_sec = get_audio_duration(input_file, explicit_duration=explicit_duration)
     chunk_specs = compute_chunk_ranges(total_sec, chunk_len=chunk_len, overlap=overlap)
@@ -85,7 +85,7 @@ def chunk_audio(input_file, output_dir, chunk_len=540, overlap=10, bitrate="48k"
         out_path = os.path.join(output_dir, spec["filename"])
         cmd = [
             "ffmpeg", "-y", "-ss", str(spec["start_sec"]), "-i", input_file,
-            "-t", str(spec["duration_sec"]), "-ac", "1", "-c:a", "aac", "-b:a", bitrate,
+            "-t", str(spec["duration_sec"]), "-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", bitrate,
             out_path
         ]
         try:
@@ -107,7 +107,7 @@ def main():
     parser.add_argument("--output-dir", default="./scratch_chunks", help="Output directory for chunks")
     parser.add_argument("--chunk-len", type=int, default=DEFAULT_CHUNK_LENGTH_SEC, help=f"Chunk length in seconds (default {DEFAULT_CHUNK_LENGTH_SEC} = {DEFAULT_CHUNK_LENGTH_SEC//60} min)")
     parser.add_argument("--overlap", type=int, default=10, help="Overlap between chunks in seconds (default 10s)")
-    parser.add_argument("--bitrate", default="48k", help="Audio bitrate (default 48k, use 32k for ultra-lightweight)")
+    parser.add_argument("--bitrate", default="32k", help="Audio bitrate (default 32k for speech at 16kHz mono)")
     parser.add_argument("--duration", type=float, default=None, help="Explicit total duration in seconds (overrides auto-probing)")
     parser.add_argument("--output-json", default="chunks_manifest.json", help="Path to output manifest JSON")
     

@@ -19,6 +19,7 @@ Provides three deterministic engineering safeguards for multi-agent parallel exe
 
 import os
 import sys
+import re
 import glob
 import json
 import math
@@ -43,6 +44,14 @@ from text_utils import (
     sanitize_ref_note,
     normalize_for_display,
     prune_redundant_slide_reading,
+    detect_lecture_termination_slide,
+    REF_NOTE_SUPPRESSION_WORD_THRESHOLD,
+    extract_tokens,
+    extract_substantive_tokens,
+    evaluate_concept_overlap,
+    parse_time_to_seconds,
+    format_seconds_to_time,
+    extract_clinical_facts,
 )
 
 
@@ -65,25 +74,29 @@ def _load_json_slides(path: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
 
 
 def _slide_needs_vision(raw_slide: Dict[str, Any]) -> bool:
-    if raw_slide.get("needs_vision_inspection") or raw_slide.get("is_image_only") or raw_slide.get("is_pure_visual"):
+    # Native PPTX/PDF tables with extracted raw_tables do NOT need expensive vision tokens!
+    has_native_extracted_table = bool(
+        raw_slide.get("raw_tables")
+        and not raw_slide.get("has_image_table")
+        and not raw_slide.get("is_scanned")
+    )
+    if raw_slide.get("has_image_table") or raw_slide.get("is_image_only") or raw_slide.get("is_pure_visual"):
         return True
-    if raw_slide.get("has_tables") or raw_slide.get("has_image_table") or raw_slide.get("tables"):
+    if raw_slide.get("ocr_uncertain") or raw_slide.get("is_scanned"):
         return True
-    if (
-        raw_slide.get("has_images")
-        or raw_slide.get("has_charts")
-        or raw_slide.get("has_smartart")
-        or raw_slide.get("has_standalone_figure")
-    ):
+    if raw_slide.get("has_charts") or raw_slide.get("has_smartart") or raw_slide.get("has_standalone_figure"):
         return True
-    if raw_slide.get("extracted_images") or raw_slide.get("fig_path") or raw_slide.get("image_path"):
+    if raw_slide.get("has_tables") and not has_native_extracted_table:
+        return True
+    if raw_slide.get("needs_vision_inspection") and not has_native_extracted_table:
         return True
     return False
 
 
 def _resolve_slide_image_path(raw_slide: Dict[str, Any], s_num: int) -> str:
     return _to_posix(
-        raw_slide.get("fig_path")
+        raw_slide.get("composite_fig_path")
+        or raw_slide.get("fig_path")
         or raw_slide.get("img_path")
         or raw_slide.get("image_path")
         or f"slide_images/slide_{s_num:02d}.png"
@@ -123,6 +136,14 @@ def _sanitize_slide_object(slide: Dict[str, Any], ref_book_name: str = "رفرن
     s = dict(slide)
     s.pop("_halo_role", None)
 
+    # Fill sparse shard output defaults so subagents can omit empty optional fields
+    s.setdefault("spoken_lecture", "")
+    s.setdefault("ref_note", "")
+    s.setdefault("qa_list", [])
+    s.setdefault("cross_references", [])
+    s.setdefault("is_ceremonial", False)
+    s.setdefault("is_skipped", False)
+
     # Normalize cluster_parent alias -> parent_lecture_slide
     if "cluster_parent" in s:
         cp_val = s.pop("cluster_parent")
@@ -144,7 +165,7 @@ def _sanitize_slide_object(slide: Dict[str, Any], ref_book_name: str = "رفرن
         spoken_wcnt = len(spoken_txt.split())
         is_skip = bool(s.get("is_skipped") or s.get("unvoiced") or s.get("skipped_by_professor"))
         needs_exp = bool(s.get("needs_reference_expansion"))
-        if spoken_wcnt >= 60 and not is_skip and not needs_exp:
+        if spoken_wcnt >= REF_NOTE_SUPPRESSION_WORD_THRESHOLD and not is_skip and not needs_exp:
             s["ref_note"] = ""
 
     if isinstance(s.get("bullets"), list):
@@ -154,6 +175,8 @@ def _sanitize_slide_object(slide: Dict[str, Any], ref_book_name: str = "رفرن
                 cb = dict(b)
                 if isinstance(cb.get("lead"), str):
                     cb["lead"] = sanitize_latex_math(cb["lead"])
+                if not cb.get("text") and isinstance(cb.get("body"), str):
+                    cb["text"] = cb["body"]
                 if isinstance(cb.get("text"), str):
                     cb["text"] = sanitize_latex_math(cb["text"])
                 clean_bullets.append(cb)
@@ -237,6 +260,142 @@ def _slide_has_valid_translated_table(slide: Dict[str, Any]) -> bool:
     return False
 
 
+def route_transcripts_to_batches(
+    batches_slides: List[List[Dict[str, Any]]],
+    transcripts_dir: str = "transcripts",
+    chunks_manifest_path: str = "chunks_manifest.json",
+) -> List[List[Dict[str, Any]]]:
+    """
+    Deterministically routes relevant transcript chunks (+1-chunk safety halo on each side)
+    to each slide batch using bilingual concept overlap and monotonic lecture progression.
+    """
+    num_batches = len(batches_slides)
+    if num_batches == 0:
+        return []
+    if not transcripts_dir or not os.path.isdir(transcripts_dir):
+        return [[] for _ in range(num_batches)]
+
+    part_files = sorted(
+        f for f in os.listdir(transcripts_dir)
+        if re.match(r'^part\d+\.txt$', f, re.IGNORECASE)
+    )
+    if not part_files:
+        return [[] for _ in range(num_batches)]
+
+    manifest_chunks: Dict[int, Dict[str, Any]] = {}
+    if chunks_manifest_path and os.path.exists(chunks_manifest_path):
+        try:
+            with open(chunks_manifest_path, "r", encoding="utf-8") as mf:
+                m_data = json.load(mf)
+            c_list = m_data.get("chunks", []) if isinstance(m_data, dict) else m_data
+            if isinstance(c_list, list):
+                for idx_c, c_item in enumerate(c_list, 1):
+                    c_idx = int(c_item.get("index", idx_c))
+                    manifest_chunks[c_idx] = c_item
+        except Exception:
+            pass
+
+    chunk_infos = []
+    for pos_idx, fname in enumerate(part_files, 1):
+        m_num = re.search(r'(\d+)', fname)
+        c_idx = int(m_num.group(1)) if m_num else pos_idx
+        fpath = os.path.join(transcripts_dir, fname)
+        try:
+            with open(fpath, "r", encoding="utf-8") as tf:
+                txt = tf.read()
+        except Exception:
+            txt = ""
+
+        start_sec = 0
+        end_sec = 0
+        m_chunk = manifest_chunks.get(c_idx, {})
+        if "start_sec" in m_chunk:
+            start_sec = int(m_chunk["start_sec"])
+        elif m_chunk.get("timestamp_start"):
+            start_sec = parse_time_to_seconds(str(m_chunk["timestamp_start"])) or 0
+        if "end_sec" in m_chunk:
+            end_sec = int(m_chunk["end_sec"])
+
+        # Fallback: parse header '[HH:MM:SS - HH:MM:SS]' from transcript file
+        hdr_m = re.search(r'\[\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*-\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*\]', txt[:200])
+        if hdr_m:
+            if start_sec == 0:
+                start_sec = parse_time_to_seconds(hdr_m.group(1)) or 0
+            if end_sec == 0:
+                end_sec = parse_time_to_seconds(hdr_m.group(2)) or start_sec
+
+        chunk_infos.append({
+            "file": _to_posix(fpath),
+            "chunk_index": c_idx,
+            "global_start_sec": start_sec,
+            "global_start_time": format_seconds_to_time(start_sec),
+            "global_end_time": format_seconds_to_time(end_sec) if end_sec > 0 else "",
+            "text": txt,
+            "tokens": extract_tokens(txt),
+        })
+
+    C = len(chunk_infos)
+    # Score each (batch, chunk) pair via bilingual concept overlap
+    scores: List[List[int]] = []
+    for target_slice in batches_slides:
+        b_parts = []
+        for s in target_slice:
+            b_parts.append(str(s.get("title_raw", "") or ""))
+            b_parts.extend(str(l) for l in (s.get("text_lines") or []))
+            b_parts.extend(str(l) for l in (s.get("ocr_text_lines") or []))
+        b_text = " ".join(b_parts)
+        b_tokens = extract_substantive_tokens(b_text)
+        row_scores = []
+        for ci in chunk_infos:
+            ov = evaluate_concept_overlap(b_tokens, ci["tokens"], ci["text"])
+            direct = b_tokens.intersection(ci["tokens"])
+            row_scores.append(len(ov) + len(direct))
+        scores.append(row_scores)
+
+    # Monotonic windowing + 1-chunk safety halo
+    assigned_per_batch: List[List[Dict[str, Any]]] = []
+    prev_c_start = 0
+    for b_idx in range(num_batches):
+        row = scores[b_idx]
+        anchor = round((b_idx / max(1, num_batches - 1)) * (C - 1)) if num_batches > 1 else 0
+        search_lo = min(prev_c_start, anchor)
+        best_score = max(row[search_lo:]) if search_lo < C else 0
+        if best_score > 0:
+            # All chunks from search_lo onward achieving >= 50% of best_score (contiguous-ish window)
+            thresh = max(1, int(best_score * 0.5))
+            hits = [c for c in range(search_lo, C) if row[c] >= thresh]
+            # Limit spread if distant noise matched, anchor around max-score chunk
+            max_c = max(range(search_lo, C), key=lambda c: row[c])
+            c_start = min(hits) if hits else max_c
+            c_end = max(hits) if hits else max_c
+            # Keep primary window tight around max_c
+            if c_end - c_start > max(2, math.ceil(C / max(1, num_batches)) + 1):
+                c_start = max_c
+                c_end = max_c
+            prev_c_start = c_start
+        else:
+            c_start = anchor
+            c_end = anchor
+
+        lo_halo = max(0, c_start - 1)
+        hi_halo = min(C - 1, c_end + 1)
+        entries = []
+        for c in range(lo_halo, hi_halo + 1):
+            ci = chunk_infos[c]
+            role = "primary" if (c_start <= c <= c_end) else ("halo_prev" if c < c_start else "halo_next")
+            entries.append({
+                "file": ci["file"],
+                "chunk_index": ci["chunk_index"],
+                "global_start_sec": ci["global_start_sec"],
+                "global_start_time": ci["global_start_time"],
+                "global_end_time": ci["global_end_time"],
+                "role": role,
+            })
+        assigned_per_batch.append(entries)
+
+    return assigned_per_batch
+
+
 def partition_slides(
     raw_slides_path: str = "raw_slides.json",
     batches_dir: str = "batches",
@@ -244,6 +403,7 @@ def partition_slides(
     halo_size: int = 1,
     img_dir: str = "slide_images",
     chunks_manifest_path: str = "chunks_manifest.json",
+    transcripts_dir: str = "transcripts",
 ) -> Dict[str, Any]:
     """
     Slices `raw_slides.json` into disjoint slide batches of size `batch_size` (default 12),
@@ -264,30 +424,77 @@ def partition_slides(
 
     batch_entries = []
     num_batches = math.ceil(total_slides / batch_size) if total_slides > 0 else 0
+    use_balanced = (batch_size >= 10 and total_slides > batch_size)
+    if use_balanced:
+        if (
+            total_slides % batch_size in (1, 2, 3)
+            and num_batches >= 2
+            and math.ceil(total_slides / (num_batches - 1)) <= batch_size + 2
+        ):
+            num_batches -= 1
 
-    for b_idx in range(num_batches):
-        start_idx = b_idx * batch_size
-        end_idx = min(start_idx + batch_size, total_slides)
-        target_slice = raw_slides_sorted[start_idx:end_idx]
+    batch_slices = []
+    if use_balanced and num_batches > 0:
+        base_sz, rem_sz = divmod(total_slides, num_batches)
+        cur_idx = 0
+        for b_idx in range(num_batches):
+            sz = base_sz + (1 if b_idx < rem_sz else 0)
+            batch_slices.append((cur_idx, cur_idx + sz, raw_slides_sorted[cur_idx:cur_idx + sz]))
+            cur_idx += sz
+    else:
+        for b_idx in range(num_batches):
+            start_idx = b_idx * batch_size
+            end_idx = min(start_idx + batch_size, total_slides)
+            batch_slices.append((start_idx, end_idx, raw_slides_sorted[start_idx:end_idx]))
+
+    routed_transcripts = route_transcripts_to_batches(
+        [slc for _, _, slc in batch_slices],
+        transcripts_dir=transcripts_dir,
+        chunks_manifest_path=chunks_manifest_path,
+    )
+
+    _SLIM_DROP_KEYS = {
+        "ocr_hint", "render_diagnostic", "is_image_heavy", "is_image_text_bearing",
+        "full_slide_rendered", "image_extraction_error", "student_review_note",
+    }
+
+    def _slim_raw_slide(sl: Dict[str, Any]) -> Dict[str, Any]:
+        out = {}
+        for k, v in sl.items():
+            if k in _SLIM_DROP_KEYS:
+                continue
+            if k not in ("slide_number", "title_raw", "text_lines") and (v is False or v is None or v == "" or v == []):
+                continue
+            out[k] = v
+        return out
+
+    def _slim_halo_slide(hs: Dict[str, Any], role: str) -> Dict[str, Any]:
+        return {
+            "slide_number": hs.get("slide_number"),
+            "title_raw": hs.get("title_raw", ""),
+            "text_lines": (hs.get("text_lines") or [])[:3],
+            "_halo_role": role,
+        }
+
+    for b_idx, (start_idx, end_idx, target_slice) in enumerate(batch_slices):
+        assigned_transcripts = routed_transcripts[b_idx] if b_idx < len(routed_transcripts) else []
 
         start_num = int(target_slice[0]["slide_number"])
         end_num = int(target_slice[-1]["slide_number"])
         batch_id = f"batch_{start_num:02d}_{end_num:02d}"
 
-        # Read-only context halo (previous and next slides)
+        # Read-only context halo (slimmed)
         halo_prev = []
         if halo_size > 0 and start_idx > 0:
             for hs in raw_slides_sorted[max(0, start_idx - halo_size):start_idx]:
-                h_copy = dict(hs)
-                h_copy["_halo_role"] = "read_only_prev_context"
-                halo_prev.append(h_copy)
+                halo_prev.append(_slim_halo_slide(hs, "read_only_prev_context"))
 
         halo_next = []
         if halo_size > 0 and end_idx < total_slides:
             for hs in raw_slides_sorted[end_idx:min(total_slides, end_idx + halo_size)]:
-                h_copy = dict(hs)
-                h_copy["_halo_role"] = "read_only_next_context"
-                halo_next.append(h_copy)
+                halo_next.append(_slim_halo_slide(hs, "read_only_next_context"))
+
+        slim_target_slice = [_slim_raw_slide(s) for s in target_slice]
 
         expected_nums = [int(s["slide_number"]) for s in target_slice]
         vision_slides = [int(s["slide_number"]) for s in target_slice if _slide_needs_vision(s)]
@@ -308,81 +515,25 @@ def partition_slides(
             "output_shard_file": output_shard_path,
             "mandatory_vision_slides": vision_slides,
             "mandatory_table_slides": table_slides,
+            "assigned_transcripts": assigned_transcripts,
             "instructions": {
-                "rule_1_isolation": (
-                    f"ONLY translate and synthesize slides {start_num} to {end_num} "
-                    f"(expected_slide_numbers={expected_nums}). Write output ONLY to '{output_shard_path}'. "
-                    "NEVER write to 'translated_slides.json' directly."
-                ),
-                "rule_2_halo": (
-                    "'halo_prev' and 'halo_next' are READ-ONLY context slides so you can detect multi-slide "
-                    "lecture clusters (parent_lecture_slide) across batch boundaries and avoid duplicating "
-                    "spoken lecture text. Do NOT include halo slides in your output JSON."
-                ),
-                "rule_3_vision_and_tables": (
-                    f"You MUST call view_file on slide images for mandatory_vision_slides={vision_slides}. "
-                    f"For mandatory_table_slides={table_slides}, you MUST populate 'table_data' with exact "
-                    "{'headers': [...], 'rows': [...]} cell-by-cell without summarizing."
-                ),
-                "rule_4_unicode_math": (
-                    "Strictly use direct Unicode symbols (≥, ≤, ±, ×, °, µ, →). NEVER use LaTeX math ($...$, \\ge, \\le)."
-                ),
-                "rule_5_ref_note_discipline": (
-                    "'ref_note' is strictly reserved for slides where the professor gave NO explanation or very brief/sparse explanation (< 30-40 words), or skipped the slide entirely ('is_skipped': true). "
-                    "If the professor gave a full, comprehensive explanation, you MUST leave 'ref_note': \"\" (empty string). Do NOT add supplementary reference notes indiscriminately."
-                ),
-                "rule_6_lecture_termination_and_unvoiced_trailing_slides": (
-                    "If the professor concludes the lecture early (e.g. says goodbye, concludes session, states 'این آخرین اسلایدم هستش') at slide K, "
-                    "or explicitly omits trailing slides, you MUST NOT hallucinate, repeat, or displace earlier lecture audio into slides K+1..N. "
-                    "All trailing unvoiced slides MUST have 'is_skipped': true (or 'unvoiced': true), 'spoken_lecture': \"\", and a mandatory "
-                    "substantive 'ref_note' (15-30 words) explaining the slide's clinical concepts from the textbook."
-                ),
-                "rule_7_continuous_global_timestamps": (
-                    "Timestamps ('audio_time', 'audio_time_range') MUST ALWAYS be continuous global presentation timestamps relative to the start of "
-                    "the full lecture (e.g. 18:20 - 21:45). NEVER use chunk-relative timestamps resetting to 00:00! If working from an audio chunk "
-                    "(e.g. chunk 3 starting at 15:00), add the chunk's start offset to each timestamp so timestamps monotonically advance across all batches."
-                ),
-                "rule_8_section_title_on_slide_one": (
-                    "Ensure Slide 1 has a descriptive 'section_title' (e.g. 'مقدمه و کلیات مبحث' or the main lecture title) so that the Table of Contents "
-                    "(TOC) covers the opening section from Slide 1."
-                ),
-                "rule_9_slide_box_strict_fidelity_and_anti_enrichment": (
-                    "Track 2 ('bullets' in Slide Box) MUST be a strict, faithful 1-to-1 mirror translation of the raw slide's English text lines. "
-                    "NEVER import or leak verbal explanations spoken by the professor into slide bullets (spoken explanations belong strictly to Track 1 'spoken_lecture'). "
-                    "NEVER use external/parametric medical memory (Harrison, UpToDate) to fabricate or expand bullets that do not exist on the slide. "
-                    "The number and semantics of bullets must strictly correspond to the raw slide's lines."
-                ),
-                "rule_10_direct_pamphlet_voice_and_zero_third_person_attribution": (
-                    "MANDATORY DIRECT PAMPHLET VOICE (قانون لحن جزوه‌ای مستقیم): Strictly FORBIDDEN to use third-person reporting phrases ('استاد گفتند', 'استاد در تبیین...', 'استاد اشاره می‌کنند که', 'بر اساس فرمایش استاد', 'طبق توضیحات استاد'). "
-                    "The heading '🎙️ توضیحات و نکات بالینی استاد: [⏱️XX:YY]' already identifies the speaker. Write directly in authoritative medical textbook/pamphlet voice with bold clinical leads (e.g. '**آستانه مصرف الکل:** ...') and numbered points. "
-                    "Count of the word 'استاد' in 'spoken_lecture' must be exactly 0! Eliminate colloquial filler words ('ببینید', 'خب', 'عرضم به حضورتون') and convert broken verbs to standard written Persian. "
-                    "NEVER insert English translations of routine words in parentheses (e.g. (Cardia), (Benign), (Bloating)); English parentheses are strictly restricted to valid clinical acronyms (PUD, PPI, EGD, etc.)."
-                ),
-                "rule_11_subtractive_spoken_lecture_and_silent_suppression": (
-                    "In Track 1 ('spoken_lecture'), enforce strict SUBTRACTIVE SYNTHESIS against slide content (Track 2): "
-                    "CRITICAL SUBTRACTIVE LAW: Do NOT paraphrase, summarize, or re-explain the slide bullets in 'spoken_lecture'! "
-                    "If a concept (e.g. definitions, anatomy, classification phases, or mechanisms) is already listed in Track 2 bullets, repeating it in Track 1—even with elevated literary Persian—is a STRICT VIOLATION that triggers the REDUNDANT_SLIDE_SPOKEN_OVERLAP gate. "
-                    "Synthesize ONLY the professor's unique verbal commentary: off-slide clinical pearls, verbal caveats, emergency warnings (🚨), clinical cases, drug dosages, and exam tips. Each distinct point or pearl should have a clear structured lead-in. "
-                    "If the professor merely read or paraphrased the slide and added no unique off-slide clinical pearls, set 'spoken_lecture': \"\" (empty string) unconditionally for silent suppression. "
-                    "EGM COVERAGE INVARIANT: The EGM Coverage Gate evaluates UNION COVERAGE (Track 1 ∪ Track 2). When a fact is present on the slide bullets, it is already fully credited! You will NEVER be penalized for omitting slide-reading or slide paraphrases from Track 1."
-                ),
-                "rule_12_strict_audio_grounding_zero_hallucination": (
-                    "STRICT AUDIO GROUNDING INVARIANT (قانون طلایی تطبیق صوت): Your ONLY source for Track 1 ('spoken_lecture') is the authentic audio transcript files in 'transcripts/'. "
-                    "You are STRICTLY FORBIDDEN from using parametric memory, external textbook knowledge, or internet searches to inject pathophysiology not spoken by the professor (e.g. lactic acidosis, tubulin inhibition, DNA double-strand breaks, leukemoid reactions). "
-                    "If the professor spoke only one brief point on a slide, record ONLY that one point without fabricating extra concepts."
-                ),
-                "rule_13_table_authenticity_law": (
-                    "TABLE AUTHENTICITY LAW (قانون اصالت جداول): Only slides that contain an actual native table in raw PowerPoint slides ('has_tables': true or native table screenshot) are allowed to use 'table_data'. "
-                    "Fabricating synthetic 3-column tables for normal bulleted text slides is STRICTLY PROHIBITED and will trigger the SYNTHETIC_TABLE_INFLATION gate. All other slides must remain standard structured bullet boxes."
-                ),
-                "rule_14_visual_schematic_series_protocol": (
-                    "VISUAL & SCHEMATIC SERIES PROTOCOL (پروتکل اسلایدهای تصویری و انیمیشنی): Slides without written text bullets (diagrams, cartoons, Osmosis animation frames) MUST NOT be left empty ('spoken_lecture': \"\" is forbidden on visual series slides!). "
-                    "Recognize that multi-frame animations represent a continuous pathophysiological chain of audio. In frames where the professor explains a mechanism, record that audio under direct pamphlet voice. "
-                    "In rapid visual frames, write a concise mechanism based strictly on the objective OCR text and visible visual elements of the image (never invent external ungrounded theories)."
-                ),
+                "rule_1_isolation": f"Translate ONLY slides {start_num}..{end_num} ({expected_nums}) -> '{output_shard_path}'. Read ONLY assigned_transcripts (if present). Never edit translated_slides.json.",
+                "rule_2_halo": "'halo_prev'/'halo_next' are read-only cluster context; omit them from output JSON.",
+                "rule_3_vision_and_tables": f"Call view_file on mandatory_vision_slides={vision_slides}. For mandatory_table_slides={table_slides}, populate exact cell-by-cell 'table_data'.",
+                "rule_4_unicode_math": "Use direct Unicode (≥, ≤, ±, ×, °, µ, →); NEVER LaTeX ($...$, \\ge, \\le).",
+                "rule_5_ref_note_discipline": f"Use 'ref_note' only on skipped/sparse (<{REF_NOTE_SUPPRESSION_WORD_THRESHOLD}w) slides; if a key formula was unvoiced on a lectured slide, set 'needs_reference_expansion': true.",
+                "rule_6_lecture_termination_and_unvoiced_trailing_slides": "On early termination (slide K), trailing slides K+1..N MUST have 'is_skipped': true, 'spoken_lecture': \"\", and textbook 'ref_note'.",
+                "rule_7_continuous_global_timestamps": "All 'audio_time_range' values MUST be continuous global timestamps (add global_start_sec offset); NEVER reset to 00:00.",
+                "rule_8_section_title_on_slide_one": "Slide 1 MUST have a descriptive 'section_title' so TOC covers opening slides.",
+                "rule_9_slide_box_strict_fidelity_and_anti_enrichment": "Track 2 'bullets' must be a strict 1:1 translation of raw slide lines; NEVER leak spoken audio or external memory into bullets.",
+                "rule_10_direct_pamphlet_voice_and_zero_third_person_attribution": "Track 1 'spoken_lecture' uses direct textbook voice (0 occurrences of 'استاد', no colloquial filler, no routine English word parentheses).",
+                "rule_11_subtractive_spoken_lecture_and_silent_suppression": "Subtractive synthesis: omit slide-reading paraphrases from 'spoken_lecture' (set \"\" if no unique pearls); EGM credits Track 1 ∪ Track 2.",
+                "rule_12_strict_audio_grounding_zero_hallucination": "Closed-world Track 1: record ONLY concepts/drugs/dosages actually stated in assigned audio transcripts.",
+                "rule_13_table_authenticity_law": "Populate 'table_data' ONLY when raw slide has a native/image table; never fabricate synthetic tables.",
+                "rule_14_visual_schematic_series_protocol": "Visual/diagram slides with 0 bullets must explain the spoken or objective OCR mechanism in 'spoken_lecture'.",
             },
             "halo_prev": halo_prev,
-            "slides": target_slice,
+            "slides": slim_target_slice,
             "halo_next": halo_next,
         }
 
@@ -400,6 +551,7 @@ def partition_slides(
             "output_shard_file": output_shard_path,
             "mandatory_vision_slides": vision_slides,
             "mandatory_table_slides": table_slides,
+            "assigned_transcripts": assigned_transcripts,
         })
 
     # Also check audio chunks for Level-1 parallel audio transcription grouping
@@ -412,7 +564,7 @@ def partition_slides(
             chunks_list = c_manifest.get("chunks", []) if isinstance(c_manifest, dict) else c_manifest
             if isinstance(chunks_list, list) and chunks_list:
                 total_audio_chunks = len(chunks_list)
-                audio_batch_size = 3
+                audio_batch_size = 4 if total_audio_chunks > 6 else 3
                 for a_idx in range(0, total_audio_chunks, audio_batch_size):
                     sub_chunks = chunks_list[a_idx:a_idx + audio_batch_size]
                     audio_groups.append({
@@ -575,7 +727,19 @@ def merge_slide_batches(
                 })
 
             if cleaned_slide.get("spoken_lecture"):
-                cleaned_slide["spoken_lecture"] = prune_redundant_slide_reading(cleaned_slide, raw_slide=raw_s)
+                before_spoken = cleaned_slide["spoken_lecture"]
+                after_spoken = prune_redundant_slide_reading(cleaned_slide, raw_slide=raw_s)
+                cleaned_slide["spoken_lecture"] = after_spoken
+                if after_spoken != before_spoken:
+                    warnings.append({
+                        "code": "SUBTRACTIVE_PRUNING_APPLIED",
+                        "batch_id": batch_id,
+                        "slide_number": s_num,
+                        "words_before": len(before_spoken.split()),
+                        "words_after": len(after_spoken.split()),
+                        "preview": before_spoken[:120],
+                        "message": f"Slide {s_num} spoken_lecture pruned from {len(before_spoken.split())} to {len(after_spoken.split())} words.",
+                    })
             if raw_s:
                 if _slide_has_table(raw_s) and not _slide_has_valid_translated_table(cleaned_slide):
                     warnings.append({
@@ -709,13 +873,7 @@ def merge_slide_batches(
                 max_time_sec = max(max_time_sec, s_st)
 
     # Detect lecture termination and hallucinated trailing lecture displacement
-    termination_phrases = ["خسته نباشید", "پایان جلسه", "آخرین اسلاید", "آخرین اسلایدم", "موفق باشید", "خداحافظ", "اتمام درس", "اتمام این جلسه"]
-    term_slide_num = None
-    for s_obj in merged_slides_sorted:
-        spk = s_obj.get("spoken_lecture", "") or ""
-        if any(tp in spk for tp in termination_phrases):
-            term_slide_num = int(s_obj.get("slide_number", 0))
-            break
+    term_slide_num = detect_lecture_termination_slide(merged_slides_sorted)
 
     if term_slide_num is not None:
         earlier_lectures = {}
@@ -847,7 +1005,7 @@ def run_qa_preflight_and_validate(
         is_skip = bool(t_s.get("is_skipped") or t_s.get("unvoiced") or t_s.get("skipped_by_professor"))
         spk_words = len(t_s.get("spoken_lecture", "").split())
         needs_exp = bool(t_s.get("needs_reference_expansion"))
-        if not is_skip and spk_words >= 40:
+        if not is_skip and spk_words >= REF_NOTE_SUPPRESSION_WORD_THRESHOLD:
             total_lectured_count += 1
             if t_s.get("ref_note", "").strip() and not needs_exp:
                 lectured_with_ref.append(s_num)
@@ -862,10 +1020,125 @@ def run_qa_preflight_and_validate(
             "detail": f"{len(lectured_with_ref)} of {total_lectured_count} lectured slides have 'ref_note'. 'ref_note' is strictly reserved for skipped or sparse-lecture slides (<30-40 words). Affected: {lectured_with_ref}",
         })
 
+    # Build Risk-Based Focused Audit Packets (T-03)
+    import random
+    base_dir = os.path.dirname(os.path.abspath(translated_path)) or "."
+    gate_flagged_map: Dict[int, List[Dict[str, Any]]] = {}
+    for diag_name in ("alignment_diagnostic_slides.json", "alignment_diagnostic_lecture.json"):
+        for cand_path in (diag_name, os.path.join(base_dir, diag_name)):
+            if os.path.exists(cand_path):
+                try:
+                    with open(cand_path, "r", encoding="utf-8") as dgf:
+                        d_json = json.load(dgf)
+                    for bucket in ("errors", "warnings", "review_items"):
+                        for item in d_json.get(bucket, []) or []:
+                            sn = item.get("slide_number")
+                            if sn is not None:
+                                gate_flagged_map.setdefault(int(sn), []).append({
+                                    "source": diag_name,
+                                    "severity": bucket.rstrip("s"),
+                                    "type": item.get("error_type") or item.get("warning_type") or item.get("type") or "",
+                                    "message": str(item.get("message", ""))[:200],
+                                })
+                except Exception:
+                    pass
+                break
+
+    for si in structural_issues:
+        sn = si.get("slide_number")
+        if sn:
+            gate_flagged_map.setdefault(int(sn), []).append({
+                "source": "qa_preflight",
+                "severity": "error",
+                "type": si.get("issue", ""),
+                "message": si.get("detail", ""),
+            })
+
+    high_risk_vision_targets = []
+    clinical_fact_audit_slides = []
+    for s_num in sorted(raw_by_num.keys()):
+        r_s = raw_by_num[s_num]
+        t_s = trans_by_num.get(s_num, {})
+        if r_s.get("has_image_table") or r_s.get("ocr_uncertain") or (s_num in gate_flagged_map and _slide_needs_vision(r_s)):
+            high_risk_vision_targets.append({
+                "slide_number": s_num,
+                "image_path": _resolve_slide_image_path(r_s, s_num),
+                "has_image_table": bool(r_s.get("has_image_table")),
+                "ocr_uncertain": bool(r_s.get("ocr_uncertain")),
+            })
+
+        r_txt = " ".join([str(r_s.get("title_raw", ""))] + [str(l) for l in (r_s.get("text_lines") or [])])
+        r_facts = extract_clinical_facts(r_txt)
+        t_parts = [str(t_s.get("title_fa", "")), str(t_s.get("spoken_lecture", ""))]
+        for b in (t_s.get("bullets") or []):
+            if isinstance(b, dict):
+                t_parts.append(f"{b.get('lead', '')} {b.get('text') or b.get('body') or ''}")
+            else:
+                t_parts.append(str(b))
+        t_facts = extract_clinical_facts(" ".join(t_parts))
+        has_critical_facts = any(
+            r_facts.get(k) or t_facts.get(k)
+            for k in ("dosages", "lab_values", "inequalities")
+        )
+        if has_critical_facts:
+            clinical_fact_audit_slides.append({
+                "slide_number": s_num,
+                "raw_facts": {k: sorted(r_facts[k]) for k in ("dosages", "lab_values", "inequalities") if r_facts.get(k)},
+                "translated_facts": {k: sorted(t_facts[k]) for k in ("dosages", "lab_values", "inequalities") if t_facts.get(k)},
+                "bullets_or_table_preview": t_parts[2:5] if t_s.get("bullets") else (["[table_data present]"] if t_s.get("table_data") else []),
+            })
+
+    boundary_packet_pairs = []
+    for end_s, start_s in boundary_pairs:
+        s_end_obj = trans_by_num.get(end_s, {})
+        s_start_obj = trans_by_num.get(start_s, {})
+        boundary_packet_pairs.append({
+            "pair": [end_s, start_s],
+            "end_slide_summary": {
+                "slide_number": end_s,
+                "title_fa": s_end_obj.get("title_fa", ""),
+                "spoken_preview": str(s_end_obj.get("spoken_lecture", ""))[:120],
+            },
+            "start_slide_summary": {
+                "slide_number": start_s,
+                "title_fa": s_start_obj.get("title_fa", ""),
+                "parent_lecture_slide": s_start_obj.get("parent_lecture_slide"),
+                "spoken_preview": str(s_start_obj.get("spoken_lecture", ""))[:120],
+            },
+        })
+
+    already_targeted = (
+        set(gate_flagged_map.keys())
+        | {v["slide_number"] for v in high_risk_vision_targets}
+        | {c["slide_number"] for c in clinical_fact_audit_slides}
+    )
+    remaining_nums = sorted(n for n in raw_by_num.keys() if n not in already_targeted)
+    spot_check_sample = []
+    if remaining_nums:
+        k_sample = min(len(remaining_nums), max(3, min(6, math.ceil(len(raw_by_num) * 0.10))))
+        sampled_nums = sorted(random.Random(len(raw_by_num)).sample(remaining_nums, k_sample))
+        for sn in sampled_nums:
+            t_s = trans_by_num.get(sn, {})
+            spot_check_sample.append({
+                "slide_number": sn,
+                "title_fa": t_s.get("title_fa", ""),
+                "bullets_count": len(t_s.get("bullets") or []),
+                "spoken_words": len(str(t_s.get("spoken_lecture", "")).split()),
+            })
+
+    focused_audit_packets = {
+        "gate_flagged_slides": [{"slide_number": sn, "issues": iss} for sn, iss in sorted(gate_flagged_map.items())],
+        "high_risk_vision_targets": high_risk_vision_targets,
+        "clinical_fact_audit_slides": clinical_fact_audit_slides,
+        "batch_boundary_pairs": boundary_packet_pairs,
+        "spot_check_sample": spot_check_sample,
+    }
+
     os.makedirs(batches_dir, exist_ok=True)
     dossier = {
         "total_raw_slides": len(raw_by_num),
         "total_translated_slides": len(trans_by_num),
+        "focused_audit_packets": focused_audit_packets,
         "table_audit_targets": table_audit_targets,
         "visual_audit_targets": visual_audit_targets,
         "ref_note_audit": {
@@ -927,6 +1200,74 @@ def run_qa_preflight_and_validate(
     }
 
 
+def validate_shard(raw_batch_path: str, shard_path: str) -> Dict[str, Any]:
+    """
+    Fast local shard validator (< 0.2s, 0 tokens) for writing subagents.
+    Checks expected slide coverage, schema validity, and per-slide alignment gates
+    before merge-batches is run.
+    """
+    from verify_slide_alignment import validate_slide_schema, check_slide_pair
+
+    if not os.path.exists(raw_batch_path):
+        raise FileNotFoundError(f"Raw batch file not found: {raw_batch_path}")
+    if not os.path.exists(shard_path):
+        raise FileNotFoundError(f"Translated shard file not found: {shard_path}")
+
+    with open(raw_batch_path, "r", encoding="utf-8") as rf:
+        raw_batch = json.load(rf)
+    raw_slides = raw_batch.get("slides", [])
+    raw_by_num = {int(s["slide_number"]): s for s in raw_slides if "slide_number" in s}
+    expected_nums = [int(n) for n in raw_batch.get("expected_slide_numbers", sorted(raw_by_num.keys()))]
+    expected_set = set(expected_nums)
+
+    shard_slides, _ = _load_json_slides(shard_path)
+    errors: List[Dict[str, Any]] = []
+    warnings: List[Dict[str, Any]] = []
+    seen_nums = set()
+
+    for s_obj in shard_slides:
+        if not isinstance(s_obj, dict) or "slide_number" not in s_obj:
+            errors.append({"slide_number": 0, "error_type": "SCHEMA_VALIDATION_ERROR", "message": "Slide entry missing 'slide_number'."})
+            continue
+        s_num = int(s_obj["slide_number"])
+        if s_num not in expected_set:
+            errors.append({"slide_number": s_num, "error_type": "OUT_OF_RANGE_HALO_SLIDE", "message": f"Slide {s_num} is outside expected batch {expected_nums}."})
+            continue
+        if s_num in seen_nums:
+            errors.append({"slide_number": s_num, "error_type": "DUPLICATE_SLIDE_IN_BATCH", "message": f"Duplicate slide {s_num} in shard."})
+            continue
+        seen_nums.add(s_num)
+
+        cleaned = _sanitize_slide_object(s_obj)
+        schema_errs = validate_slide_schema(cleaned, idx=s_num)
+        for se in schema_errs:
+            errors.append({"slide_number": s_num, "error_type": "SCHEMA_VALIDATION_ERROR", "message": se})
+
+        raw_s = raw_by_num.get(s_num)
+        if raw_s:
+            pair_issues = check_slide_pair(raw_s, cleaned, allow_review=False)
+            for iss in pair_issues:
+                if iss.get("severity") == "error":
+                    errors.append(iss)
+                else:
+                    warnings.append(iss)
+
+    missing_nums = sorted(expected_set - seen_nums)
+    if missing_nums:
+        errors.append({
+            "slide_number": missing_nums[0],
+            "error_type": "MISSING_SLIDES_IN_BATCH",
+            "message": f"Shard is missing expected slides: {missing_nums}",
+        })
+
+    return {
+        "status": "PASSED" if not errors else "FAILED",
+        "errors": errors,
+        "warnings": warnings,
+        "checked_slides": len(seen_nums),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description="Multi-Agent Batch Partitioner, Merger, and QA Orchestrator")
     sub = parser.add_subparsers(dest="subcommand")
@@ -938,6 +1279,7 @@ def main():
     p_part.add_argument("--halo-size", type=int, default=1, help="Number of read-only context halo slides (default: 1)")
     p_part.add_argument("--img-dir", default="slide_images", help="Slide images directory")
     p_part.add_argument("--chunks-manifest", default="chunks_manifest.json", help="Audio chunks manifest path")
+    p_part.add_argument("--transcripts-dir", default="transcripts", help="Directory containing partXX.txt transcripts for deterministic batch routing")
 
     p_merge = sub.add_parser("merge-batches", help="Validate and merge translated batch shards into translated_slides.json")
     p_merge.add_argument("--batches-dir", default="batches", help="Directory containing batch shards")
@@ -953,6 +1295,10 @@ def main():
     p_qa.add_argument("--qa-report", default="qa_audit_report.json", help="Path to QA Critic Subagent JSON report")
     p_qa.add_argument("--require-report", action="store_true", help="Fail with exit code 1 if qa_audit_report.json is missing or not PASSED")
 
+    p_val = sub.add_parser("validate-shard", help="Fast local validation of a translated batch shard before merge")
+    p_val.add_argument("--raw-batch", required=True, help="Path to batches/batch_XX_YY_raw.json")
+    p_val.add_argument("--shard", required=True, help="Path to batches/translated_batch_XX_YY.json")
+
     args = parser.parse_args()
     if args.subcommand == "partition":
         manifest = partition_slides(
@@ -962,6 +1308,7 @@ def main():
             halo_size=args.halo_size,
             img_dir=args.img_dir,
             chunks_manifest_path=args.chunks_manifest,
+            transcripts_dir=args.transcripts_dir,
         )
         print(f"✅ Partitioned {manifest['total_slides']} slides into {manifest['total_batches']} isolated batches (batch_size={manifest['batch_size']}, halo={manifest['halo_size']}).")
         print(f"   Manifest written to: {_to_posix(os.path.join(args.batches_dir, 'batches_manifest.json'))}")
@@ -1020,6 +1367,17 @@ def main():
         elif args.require_report:
             print(f"❌ Required QA Critic Report '{args.qa_report}' is missing! Invoke the QA Critic Subagent first.")
         sys.exit(0 if res["passed"] else 1)
+
+    elif args.subcommand == "validate-shard":
+        res = validate_shard(args.raw_batch, args.shard)
+        if res["status"] == "PASSED":
+            print(f"✅ Shard '{args.shard}' PASSED ({res['checked_slides']} slides, {len(res['warnings'])} warning(s)).")
+            sys.exit(0)
+        else:
+            print(f"❌ Shard '{args.shard}' FAILED with {len(res['errors'])} error(s):")
+            for err in res["errors"]:
+                print(f"   - Slide {err.get('slide_number', 0)} [{err.get('error_type', 'ERROR')}]: {err.get('message')}")
+            sys.exit(1)
     else:
         parser.print_help()
         sys.exit(1)

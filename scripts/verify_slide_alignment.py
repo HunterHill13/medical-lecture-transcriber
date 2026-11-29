@@ -38,9 +38,13 @@ from text_utils import (
     validate_cross_reference,
     normalize_for_matching,
     PERSIAN_PHARMA_INTERVENTIONS,
+    PHARMA_SYNONYMS,
     evaluate_concept_overlap,
     has_ref_note_prefix,
     extract_clinical_facts,
+    detect_inequality_polarity_reversals,
+    detect_lecture_termination_slide,
+    REF_NOTE_SUPPRESSION_WORD_THRESHOLD,
     COMBINED_DIGITS,
     sanitize_presentation_text,
     sanitize_latex_math,
@@ -216,7 +220,7 @@ def validate_slide_schema(slide_dict, idx, available_slide_nums=None):
     if isinstance(bullets, list):
         for b_idx, b in enumerate(bullets):
             if isinstance(b, dict):
-                if not isinstance(b.get("lead", ""), str) or not isinstance(b.get("text", ""), str):
+                if not isinstance(b.get("lead", ""), str) or not isinstance((b.get("text") or b.get("body") or ""), str):
                     errs.append(f"Slide {s_num or idx}, bullet {b_idx}: 'lead' and 'text' in bullet dict must be strings")
             elif isinstance(b, (tuple, list)):
                 if len(b) != 2:
@@ -461,7 +465,7 @@ def check_slide_pair(raw_item: dict, trans_item: dict, trans_db: dict = None, al
     trans_bullet_texts = []
     for b in trans_item.get("bullets", []):
         if isinstance(b, dict):
-            b_txt = b.get("lead", "") + " " + b.get("text", "")
+            b_txt = b.get("lead", "") + " " + (b.get("text") or b.get("body") or "")
             trans_searchable += " " + b_txt
             trans_bullet_texts.append(b_txt)
         elif isinstance(b, (tuple, list)):
@@ -857,13 +861,40 @@ def check_slide_pair(raw_item: dict, trans_item: dict, trans_db: dict = None, al
                     "remediation_action": f"Incorporate the omitted quantitative data ({omission_str}) verbatim into Slide {num} translated bullets or table."
                 })
 
+            # 7. Inequality Polarity Reversal Gate (INEQUALITY_POLARITY_REVERSAL)
+            hard_revs, soft_revs = detect_inequality_polarity_reversals(
+                raw_facts.get("inequalities", set()),
+                trans_facts.get("inequalities", set()),
+            )
+            if hard_revs and not is_student_review:
+                rev_str = "; ".join(hard_revs[:4])
+                issues.append({
+                    "type": "INEQUALITY_POLARITY_REVERSAL",
+                    "error_type": "INEQUALITY_POLARITY_REVERSAL",
+                    "severity": "error",
+                    "slide_number": num,
+                    "message": f"INEQUALITY POLARITY REVERSAL at Slide {num}: {rev_str}. Flipped < / > cutoff is a critical clinical error.",
+                    "reversals": hard_revs,
+                    "remediation_action": f"Fix the reversed inequality direction(s) ({rev_str}) in Slide {num} immediately.",
+                })
+            elif soft_revs and not is_student_review:
+                rev_str = "; ".join(soft_revs[:4])
+                issues.append({
+                    "type": "INEQUALITY_POLARITY_REVERSAL",
+                    "error_type": "INEQUALITY_POLARITY_REVERSAL",
+                    "severity": "warning",
+                    "slide_number": num,
+                    "message": f"INEQUALITY BOUNDARY SHIFT at Slide {num}: {rev_str} (< vs <= or > vs >=).",
+                    "reversals": soft_revs,
+                })
+
         # Check 3.3.1: Anti-Clause Parentheses Gate (Strict Parenthetical Entity Enforcement)
         # Strictly forbids copying full English sentences, clauses, or long descriptive phrases into parentheses.
         # English in slide bullets is strictly reserved for concise proper names, drug names, and entity acronyms.
         for b_idx, b in enumerate(trans_item.get("bullets", [])):
             b_txt = ""
             if isinstance(b, dict):
-                b_txt = b.get("lead", "") + " " + b.get("text", "")
+                b_txt = b.get("lead", "") + " " + (b.get("text") or b.get("body") or "")
             elif isinstance(b, (tuple, list)):
                 b_txt = " ".join(str(x) for x in b)
             else:
@@ -943,7 +974,7 @@ def check_slide_pair(raw_item: dict, trans_item: dict, trans_db: dict = None, al
         bullet_texts = []
         for b_idx, b in enumerate(trans_item.get("bullets", [])):
             if isinstance(b, dict):
-                bullet_texts.append(b.get("lead", "") + " " + b.get("text", ""))
+                bullet_texts.append(b.get("lead", "") + " " + (b.get("text") or b.get("body") or ""))
                 if "source_refs" in b:
                     srefs = b["source_refs"]
                     if not isinstance(srefs, list):
@@ -1009,7 +1040,7 @@ def check_slide_pair(raw_item: dict, trans_item: dict, trans_db: dict = None, al
 
                                 if line_text:
                                     line_tokens = extract_tokens([line_text])
-                                    b_text = b.get("lead", "") + " " + b.get("text", "")
+                                    b_text = b.get("lead", "") + " " + (b.get("text") or b.get("body") or "")
                                     b_tokens = extract_tokens([b_text])
                                     line_expanded = set(line_tokens)
                                     for lt in line_tokens:
@@ -1062,7 +1093,11 @@ def check_slide_pair(raw_item: dict, trans_item: dict, trans_db: dict = None, al
         for bt in bullet_tokens:
             if bt in PERSIAN_PHARMA_INTERVENTIONS:
                 en_drug = PERSIAN_PHARMA_INTERVENTIONS[bt].lower()
-                if bt not in raw_full_corpus and en_drug not in raw_full_corpus and en_drug not in raw_tech_tokens:
+                synonyms = PHARMA_SYNONYMS.get(en_drug, {en_drug})
+                if bt not in raw_full_corpus and not any(
+                    syn in raw_full_corpus or syn in raw_tech_tokens
+                    for syn in synonyms
+                ):
                     unsupported_persian_pharma.add(bt)
 
         # Source Quote Verification
@@ -1127,13 +1162,25 @@ def check_slide_pair(raw_item: dict, trans_item: dict, trans_db: dict = None, al
                 elif isinstance(r, str):
                     row_str = r
                 
-                # Check for numerical / grade classification hallucination:
-                # E.g. Grade 0 / گرید ۰ when '0' or 'zero' or '۰' does not exist anywhere in raw slide
-                grade_match = re.search(r'(?:گرید|درجه|grade|stage|گروه|تیپ)\s*([0-9\u06F0-\u06F9IVXLCDM]+)', row_str, re.IGNORECASE)
-                if grade_match:
+                # Check for numerical / grade classification hallucination (with Roman <-> Arabic equivalence):
+                ROMAN_ARABIC_EQUIV = {
+                    "1": {"1", "i"}, "2": {"2", "ii"}, "3": {"3", "iii"},
+                    "4": {"4", "iv"}, "5": {"5", "v"}, "6": {"6", "vi"},
+                    "i": {"1", "i"}, "ii": {"2", "ii"}, "iii": {"3", "iii"},
+                    "iv": {"4", "iv"}, "v": {"5", "v"}, "vi": {"6", "vi"},
+                    "0": {"0", "zero"},
+                }
+                for grade_match in re.finditer(r'(?:گرید|درجه|grade|stage|گروه|تیپ)\s*([0-9\u06F0-\u06F9IVXLCDM]+)', row_str, re.IGNORECASE):
                     found_grade = grade_match.group(1).lower()
                     grade_norm = normalize_for_matching(found_grade)
-                    if grade_norm not in raw_norm and found_grade not in raw_full_table_text:
+                    equivs = ROMAN_ARABIC_EQUIV.get(grade_norm, {grade_norm})
+                    is_grounded_grade = any(
+                        eq in raw_full_tokens
+                        or re.search(rf'(?<![a-z0-9]){re.escape(eq)}(?![a-z0-9])', raw_norm)
+                        or re.search(rf'(?<![a-z0-9]){re.escape(eq)}(?![a-z0-9])', raw_full_table_text)
+                        for eq in equivs
+                    )
+                    if not is_grounded_grade:
                         issues.append({
                             "type": "UNGROUNDED_TABLE_ROW_CONTENT",
                             "error_type": "UNGROUNDED_TABLE_ROW_CONTENT",
@@ -1157,7 +1204,7 @@ def check_slide_pair(raw_item: dict, trans_item: dict, trans_db: dict = None, al
             raw_substantive_tokens = extract_substantive_tokens(raw_all_lines)
             raw_expanded = expand_bilingual_concepts(raw_substantive_tokens)
 
-            # Incorporate allowed acronym components into raw_expanded
+            # Incorporate allowed acronym components and pharma synonyms into raw_expanded
             for rt in raw_substantive_tokens:
                 rtl = rt.lower()
                 if rtl in MEDICAL_ACRONYM_COMPONENTS:
@@ -1166,8 +1213,22 @@ def check_slide_pair(raw_item: dict, trans_item: dict, trans_db: dict = None, al
                     if rtl in words:
                         raw_expanded.add(acr)
                         raw_expanded.update(words)
+            for fa_drug, en_drug in PERSIAN_PHARMA_INTERVENTIONS.items():
+                syns = PHARMA_SYNONYMS.get(en_drug.lower(), {en_drug.lower()})
+                if any(s in raw_all_text.lower() for s in syns):
+                    raw_expanded.add(fa_drug)
 
-            raw_digits = set(re.findall(r'\d+', raw_all_text.translate(COMBINED_DIGITS)))
+            raw_clean_digits_text = re.sub(r'(?<=\d)[,\u060C](?=\d{3}(?!\d))', '', raw_all_text.translate(COMBINED_DIGITS))
+            raw_digits = set(re.findall(r'\d+', raw_clean_digits_text))
+            _EN_WORD_DIGITS = {
+                "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+                "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+                "first": "1", "second": "2", "third": "3",
+            }
+            raw_all_lower = raw_all_text.lower()
+            for ew, ed in _EN_WORD_DIGITS.items():
+                if re.search(rf'\b{ew}\b', raw_all_lower):
+                    raw_digits.add(ed)
 
             spoken_txt = trans_item.get("spoken_lecture", "") or ""
             if isinstance(spoken_txt, list):
@@ -1185,7 +1246,7 @@ def check_slide_pair(raw_item: dict, trans_item: dict, trans_db: dict = None, al
             for b_idx, b in enumerate(trans_bullets):
                 b_str = ""
                 if isinstance(b, dict):
-                    b_str = (b.get("lead", "") + " " + b.get("text", "")).strip()
+                    b_str = (b.get("lead", "") + " " + (b.get("text") or b.get("body") or "")).strip()
                 elif isinstance(b, (tuple, list)):
                     b_str = " ".join(str(x) for x in b).strip()
                 else:
@@ -1196,7 +1257,8 @@ def check_slide_pair(raw_item: dict, trans_item: dict, trans_db: dict = None, al
 
                 b_sub = extract_substantive_tokens([b_str])
                 b_all = extract_tokens([b_str])
-                b_digits = set(re.findall(r'\d+', b_str.translate(COMBINED_DIGITS)))
+                b_clean_digits_text = re.sub(r'(?<=\d)[,\u060C](?=\d{3}(?!\d))', '', b_str.translate(COMBINED_DIGITS))
+                b_digits = set(re.findall(r'\d+', b_clean_digits_text))
 
                 # Check grounding against raw slide
                 overlap_concept = evaluate_concept_overlap(raw_substantive_tokens, b_sub, b_str)
@@ -1210,7 +1272,7 @@ def check_slide_pair(raw_item: dict, trans_item: dict, trans_db: dict = None, al
                 clinical_fabricated_digits = {d for d in fabricated_digits if d != str(b_idx + 1) and (not d.isdigit() or int(d) != (b_idx + 1))}
 
                 is_grounded = bool(
-                    (overlap_concept or overlap_expanded or overlap_direct or overlap_reverse or (isinstance(b, dict) and b.get("source_refs")))
+                    (overlap_concept or overlap_expanded or overlap_direct or overlap_reverse or (b_digits and b_digits.intersection(raw_digits)) or (isinstance(b, dict) and b.get("source_refs")))
                     and not (clinical_fabricated_digits and len(trans_bullets) > max(1, num_raw_source_lines))
                 )
 
@@ -1510,7 +1572,7 @@ def main():
         needs_exp = bool(trans_item.get("needs_reference_expansion"))
         spoken_words = len(trans_item.get("spoken_lecture", "").split())
 
-        if not is_skipped and spoken_words >= 40:
+        if not is_skipped and spoken_words >= REF_NOTE_SUPPRESSION_WORD_THRESHOLD:
             total_lectured_slides += 1
             if ref_note and not needs_exp:
                 lectured_slides_with_ref_note.append(num)
@@ -1677,14 +1739,8 @@ def main():
                 max_prev_sec = max(max_prev_sec, st_sec)
 
     # Check 5.3: Lecture Termination & Hallucinated Trailing Lecture Displacement Audit
-    term_phrases = ["خسته نباشید", "پایان جلسه", "آخرین اسلاید", "آخرین اسلایدم", "موفق باشید", "خداحافظ", "اتمام درس", "اتمام این جلسه"]
-    termination_slide = None
-    for num in range(1, total_slides + 1):
-        t_item = trans_db.get(num, {})
-        spk = t_item.get("spoken_lecture", "") or ""
-        if any(tp in spk for tp in term_phrases):
-            termination_slide = num
-            break
+    sorted_trans_slides = [trans_db[num] for num in range(1, total_slides + 1) if num in trans_db]
+    termination_slide = detect_lecture_termination_slide(sorted_trans_slides)
 
     if termination_slide is not None:
         earlier_lectures = {}

@@ -33,9 +33,10 @@ MEDICAL_TRANSCRIPTION_PROMPT = """شما یک متخصص پیاده‌سازی �
 
 دستورالعمل‌های حیاتی:
 ۱. تمام بیانات، شوخی‌ها، مثال‌های بالینی، نام بیماری‌ها، داروها و دوزها را بدون کم و کاست پیاده‌سازی کنید.
-۲. اصطلاحات تخصصی پزشکی (مانند TSH, PTH, T3/T4, Hypothyroidism, Cushing, Adenoma, Incidentaloama) را با املای دقیق ثبت کنید.
+۲. اصطلاحات تخصصی پزشکی (مانند TSH, PTH, T3/T4, Hypothyroidism, Cushing, Adenoma, Incidentaloma) را با املای دقیق ثبت کنید.
 ۳. از خلاصه‌سازی، بازنویسی کلی یا حذف هرگونه جمله استاد اکیداً خودداری کنید.
 ۴. متن را ساختاریافته و با پاراگراف‌بندی مناسب ارائه دهید.
+۵. هر ۶۰ ثانیه یک‌بار و همچنین در هر تغییر مبحث یا رفتن به اسلاید جدید، زمان دقیق را با فرمت [MM:SS] در ابتدای پاراگراف درج کنید (مثلاً [01:00]، [02:15]).
 """
 
 def get_mime_type(file_path: str) -> str:
@@ -50,8 +51,12 @@ def get_mime_type(file_path: str) -> str:
     }
     return mapping.get(ext, "audio/mp4")
 
-DEFAULT_PRIMARY_MODEL = "gemini-flash-latest"
-DEFAULT_FALLBACK_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-3-flash-preview"]
+DEFAULT_PRIMARY_MODEL = os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-flash-latest")
+DEFAULT_FALLBACK_MODELS = [
+    m.strip()
+    for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash,gemini-2.0-flash").split(",")
+    if m.strip()
+]
 
 def transcribe_chunk_with_gemini_rest(
     chunk_path: str,
@@ -201,6 +206,7 @@ def main():
         sys.exit(1)
         
     print(f"🎙️ Starting Gemini Cloud Transcription for {len(chunks)} audio chunks with {args.model}...")
+    failed_chunks = []
     for idx, c in enumerate(chunks, 1):
         c_path = c.get("path") or os.path.join(args.chunks_dir, c["filename"])
         out_name = f"part{idx:02d}.txt"
@@ -209,6 +215,13 @@ def main():
         if os.path.exists(out_path) and os.path.getsize(out_path) > 50:
             print(f"   [Skip] Chunk {idx}/{len(chunks)} already transcribed: {out_name}")
             continue
+
+        if os.path.exists(c_path) and os.path.getsize(c_path) > 14 * 1024 * 1024:
+            print(
+                f"   ⚠️ Warning: Chunk {idx} ({os.path.basename(c_path)}) exceeds 14 MB; "
+                "re-chunk with 'chunk_audio.py --bitrate 32k' to avoid HTTP 413 payload errors.",
+                file=sys.stderr,
+            )
             
         t_start = c.get("timestamp_start", "00:00:00")
         t_end = format_seconds_to_time(int(c.get("end_sec", 0))) if "end_sec" in c else ""
@@ -223,7 +236,15 @@ def main():
             print(f"   ✅ Saved {out_name} ({len(transcript.split())} words)")
         except Exception as e:
             print(f"   ❌ Failed to transcribe chunk {idx}: {e}", file=sys.stderr)
-            
+            failed_chunks.append((idx, os.path.basename(c_path), str(e)))
+
+    if failed_chunks:
+        print(
+            f"\n❌ Transcription aborted: {len(failed_chunks)} chunk(s) failed: {failed_chunks}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     print(f"\n🎉 All chunks processed. Transcripts saved in '{args.output_dir}'.")
 
 if __name__ == "__main__":

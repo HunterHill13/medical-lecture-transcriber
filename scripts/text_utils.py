@@ -129,6 +129,15 @@ LATEX_MATH_SYMBOL_REPLACEMENTS = [
     (r'\\\s*omega(?![a-zA-Z])', 'ω'),
     (r'\\\s*Omega(?![a-zA-Z])', 'Ω'),
     (r'\\\s*pi(?![a-zA-Z])', 'π'),
+    (r'\\\s*kappa(?![a-zA-Z])', 'κ'),
+    (r'\\\s*chi(?![a-zA-Z])', 'χ'),
+    (r'\\\s*tau(?![a-zA-Z])', 'τ'),
+    (r'\\\s*rho(?![a-zA-Z])', 'ρ'),
+    (r'\\\s*eta(?![a-zA-Z])', 'η'),
+    (r'\\\s*phi(?![a-zA-Z])', 'φ'),
+    (r'\\\s*psi(?![a-zA-Z])', 'ψ'),
+    (r'\\\s*zeta(?![a-zA-Z])', 'ζ'),
+    (r'\\\s*nu(?![a-zA-Z])', 'ν'),
 ]
 
 def sanitize_latex_math(text: str) -> str:
@@ -167,17 +176,17 @@ def sanitize_latex_math(text: str) -> str:
                lambda m: ''.join(SUBSCRIPT_CHAR_MAP.get(c, c) for c in (m.group(1) or m.group(2))), t)
     t = re.sub(r'(?<=[A-Za-z0-9\)\}\]])\s*\^\s*([0-9\+\-n])|\^\s*([0-9\+\-n])',
                lambda m: SUPERSCRIPT_CHAR_MAP.get(m.group(1) or m.group(2), (m.group(1) or m.group(2))), t)
-    t = re.sub(r'(?<=[A-Z\)\}\]\d])\s*(?<!\\)\_\s*([0-9\+\-a-zA-Z])|(?<=[A-Z][a-z])\s*(?<!\\)\_\s*([0-9\+\-a-zA-Z])',
+    t = re.sub(r'(?<=[A-Z\)\}\]])\s*(?<!\\)\_\s*(\d)(?!\d)|(?<=[A-Z][a-z])\s*(?<!\\)\_\s*(\d)(?!\d)',
                lambda m: SUBSCRIPT_CHAR_MAP.get(m.group(1) or m.group(2), (m.group(1) or m.group(2))), t)
 
     # 5. Spacing around relational/operator symbols when glued directly to digits
     t = re.sub(r'(?<=[≥≤≈≠±])(?=\d)', ' ', t)
 
-    # 6. Delimiters \( ... \), \[ ... \], $$ ... $$, $ ... $
+    # 6. Delimiters \( ... \), \[ ... \], $$ ... $$, $ ... $ (preserve currency like $500)
     t = re.sub(r'\\\[(.*?)\\\]', r'\1', t)
     t = re.sub(r'\\\((.*?)\\\)', r'\1', t)
     t = re.sub(r'\$\$(.*?)\$\$', r'\1', t)
-    t = re.sub(r'\$(.*?)\$', r'\1', t)
+    t = re.sub(r'\$([^$]*?(?:[A-Za-z_\\^≥≤±×÷=]|,[ \t]*\d)[^$]*?)\$', r'\1', t)
 
     # 7. Escaped LaTeX characters and stray delimiters
     t = t.replace(r'\%', '%')
@@ -185,7 +194,7 @@ def sanitize_latex_math(text: str) -> str:
     t = t.replace(r'\_', '_')
     t = t.replace(r'\[', '').replace(r'\]', '')
     t = t.replace(r'\(', '').replace(r'\)', '')
-    t = t.replace('$', '')
+    t = re.sub(r'\$(?!\d+(?:[,\.]\d+)?(?:\s*(?:million|billion|USD|دلار))?(?:\s|$|[،.,;]))', '', t)
 
     # 8. Collapse redundant spaces
     t = re.sub(r'[ \t]+', ' ', t)
@@ -1252,8 +1261,8 @@ ALLOWED_CLINICAL_ACRONYMS = {
 }
 RECOGNIZED_ACRONYMS = ALLOWED_CLINICAL_ACRONYMS
 
-# Routine prose words, verbs, descriptors that must NEVER be parenthesized in slide bullets or spoken lecture
-DISALLOWED_PROSE_WORDS = {
+# Routine prose words, verbs, descriptors that must NEVER be parenthesized alone
+STRICTLY_ROUTINE_SINGLE_WORDS = {
     "define", "defines", "defined", "defining", "definition", "definitions",
     "older", "younger", "elderly", "aged", "age", "ages",
     "smoke", "smoking", "smoker", "smokers",
@@ -1271,12 +1280,45 @@ DISALLOWED_PROSE_WORDS = {
     "investigation", "investigations", "evaluation", "evaluations", "assessment", "assessments",
     "examination", "examinations", "exam", "exams", "history", "physical",
     "primary", "secondary", "tertiary", "acute", "chronic", "benign", "malignant",
-    "cardia", "bloating", "indigestion", "satiety", "anorexia", "alarm"
+    "cardia", "bloating", "indigestion", "anorexia", "alarm",
+    "early", "late", "prostatic",
+}
+DISALLOWED_PROSE_WORDS = STRICTLY_ROUTINE_SINGLE_WORDS | {"satiety"}
+
+_CLINICAL_MULTIWORD_SUFFIXES = (
+    "itis", "osis", "emia", "pathy", "oma", "plasia", "thermia",
+    "ectomy", "otomy", "scopy", "algia", "megaly", "thyroidism",
+    "parathyroidism", "tension", "glycemia", "natremia", "kalemia",
+)
+
+_CLINICAL_MULTIWORD_HEADS = {
+    "pancreatitis", "hyperparathyroidism", "hyperplasia", "hyperthermia",
+    "ulcer", "disease", "syndrome", "satiety", "dyspepsia", "hemorrhage",
+    "perforation", "obstruction", "anorexia", "gastritis", "esophagitis",
+    "cirrhosis", "hepatitis", "cholangitis", "cholecystitis", "appendicitis",
+    "diverticulitis", "colitis", "stenosis", "insufficiency", "failure",
+    "carcinoma", "adenoma", "lymphoma", "sarcoma", "melanoma", "leukemia",
 }
 
 
+def is_valid_clinical_acronym(w: str) -> bool:
+    """Return True only for genuine clinical/serological/gene acronyms, not ordinary TitleCase words."""
+    if not SEROLOGY_ACRONYM_PATTERN.match(w):
+        return False
+    w_lower = w.lower().strip(".")
+    if w_lower in ALLOWED_CLINICAL_ACRONYMS:
+        return True
+    if w_lower.startswith("anti-"):
+        return True
+    if sum(1 for c in w if c.isupper()) >= 2:
+        return True
+    if re.search(r'[A-Za-z]', w) and re.search(r'\d', w):
+        return True
+    return False
+
+
 EPONYM_ANATOMICAL_PATTERN = re.compile(
-    r"""^[A-Z][a-z]+(?:'[a-z]+)?(?:\s+(?:of|and|the|de|la|von)\s+[A-Z][a-z]+(?:'[a-z]+)?|\s+[A-Z][a-z]+(?:'[a-z]+)?|\s+(?:cells?|veins?|arter(?:y|ies)|ducts?|zones?|tracts?|spaces?|canals?|sinusoids?|lobules?|cords?|plates?|patches?|rings?|nodes?|folds?|complex(?:es)?|system|syndrome|barrier|triad|sheath|body|bodies|corpuscle|corpuscles|fiber|fibers))*$"""
+    r"""^[A-Z][a-z]+(?:'[a-z]+)?(?:\s+(?:of|and|the|de|la|von)\s+[A-Z][a-z]+(?:'[a-z]+)?|\s+[A-Z][a-z]+(?:'[a-z]+)?|\s+(?:cells?|veins?|arter(?:y|ies)|ducts?|zones?|tracts?|spaces?|canals?|sinusoids?|lobules?|cords?|plates?|patches?|rings?|nodes?|folds?|complex(?:es)?|system|syndrome|barrier|triad|sheath|body|bodies|corpuscle|corpuscles|fiber|fibers))+$"""
 )
 
 MEASUREMENT_RANGE_PATTERN = re.compile(
@@ -1313,11 +1355,29 @@ def is_allowed_parenthetical(p_str: str) -> bool:
     if not en_words:
         return True
 
-    # If any word in the parenthetical is a known disallowed prose word, fail immediately
-    for w in en_words:
-        w_lower = w.lower().strip('.')
-        if w_lower in DISALLOWED_PROSE_WORDS:
+    en_lowers = [w.lower().strip('.') for w in en_words]
+
+    # Single-word routine prose check
+    if len(en_words) == 1:
+        if en_lowers[0] in DISALLOWED_PROSE_WORDS:
             return False
+    else:
+        # Multi-word: reject immediately if ALL words are routine prose/stopwords (e.g. 'Older age', 'Mucosal defect')
+        routine_or_stop = STRICTLY_ROUTINE_SINGLE_WORDS | ENGLISH_PROSE_STOPWORDS
+        if all(wl in routine_or_stop for wl in en_lowers):
+            return False
+        # Allow 2-4 word clinical diagnosis/syndrome noun phrases
+        has_clinical_term = any(
+            wl in UNIFIED_SPECIFIC_MEDICAL_TERMS
+            or wl in SPECIFIC_MEDICAL_TERMS
+            or wl in PERSIAN_PHARMA_INTERVENTIONS
+            or wl in ALLOWED_CLINICAL_ACRONYMS
+            or wl in _CLINICAL_MULTIWORD_HEADS
+            or wl.endswith(_CLINICAL_MULTIWORD_SUFFIXES)
+            for wl in en_lowers
+        )
+        if 2 <= len(en_words) <= 4 and has_clinical_term:
+            return True
 
     # 2. Medical eponyms and proper anatomical noun phrases (e.g. Space of Disse, Kupffer cells)
     if EPONYM_ANATOMICAL_PATTERN.match(clean):
@@ -1330,8 +1390,8 @@ def is_allowed_parenthetical(p_str: str) -> bool:
             continue
         if w_lower in ALLOWED_CLINICAL_ACRONYMS or clean.lower() in ALLOWED_CLINICAL_ACRONYMS:
             continue
-        # Mixed-case serology / viral / molecular acronyms (e.g. HBsAg, Anti-HBc, Anti-HBs, mRNA, CD4, PUD)
-        if SEROLOGY_ACRONYM_PATTERN.match(w) and (any(c.isupper() for c in w) or w.startswith('Anti-')):
+        # Strict serology / viral / molecular acronyms (requires >=2 uppercase, Anti-, or digit+letter)
+        if is_valid_clinical_acronym(w):
             continue
         # Recognized gene symbol
         if re.fullmatch(r'^[A-Z0-9]{2,8}$', w) or w in {"Ret", "Ras", "Myc", "Fos", "Jun"}:
@@ -1510,6 +1570,21 @@ def expand_bilingual_concepts(tokens: Set[str]) -> Set[str]:
             expanded.update(EXPANDED_BILINGUAL_FA_TO_EN[tl])
     return expanded
 
+PHARMA_SYNONYMS = {
+    "propylthiouracil": {"ptu", "propylthiouracil"},
+    "aspirin": {"asa", "aspirin", "acetylsalicylic"},
+    "hydrochlorothiazide": {"hctz", "hydrochlorothiazide", "thiazide"},
+    "heparin": {"heparin", "ufh", "lmwh", "enoxaparin"},
+    "warfarin": {"warfarin", "coumadin"},
+    "furosemide": {"furosemide", "lasix"},
+    "metformin": {"metformin", "glucophage"},
+    "levothyroxine": {"levothyroxine", "lt4", "l-t4", "synthroid"},
+    "methimazole": {"methimazole", "mmi", "tapazole"},
+    "omeprazole": {"omeprazole", "ppi"},
+    "pantoprazole": {"pantoprazole", "ppi"},
+}
+
+
 def is_ceremonial_slide(slide_item: dict) -> bool:
     """
     Robust detection of ceremonial/non-academic slides (Bismillah, salawat, thanks, welcome)
@@ -1530,7 +1605,7 @@ def is_ceremonial_slide(slide_item: dict) -> bool:
     if "bullets" in slide_item:
         for b in slide_item.get("bullets", []):
             if isinstance(b, dict):
-                corpus += " " + str(b.get("lead", "")) + " " + str(b.get("text", ""))
+                corpus += " " + str(b.get("lead", "")) + " " + str(b.get("text") or b.get("body") or "")
             elif isinstance(b, (tuple, list)):
                 corpus += " " + " ".join(str(x) for x in b)
             else:
@@ -1560,6 +1635,7 @@ def is_ceremonial_slide(slide_item: dict) -> bool:
     return False
 
 DEFAULT_CHUNK_LENGTH_SEC = 540
+REF_NOTE_SUPPRESSION_WORD_THRESHOLD = 50
 
 def validate_cross_reference(cross_ref_entry: Union[dict, str], current_slide_num: Optional[int] = None, available_slide_nums: Optional[Set[int]] = None) -> tuple[bool, str]:
     """
@@ -1613,28 +1689,69 @@ def extract_clinical_facts(text: str) -> dict:
             "lab_values": set(),
             "ranges": set(),
             "ratios": set(),
-            "numbers": set()
+            "cohort_ages": set(),
+            "numbers": set(),
+            "inequalities": set(),
         }
         
     norm_text = sanitize_presentation_text(str(text))
     norm_text = norm_text.translate(COMBINED_DIGITS).lower()
+    # Normalize Persian decimal separator '٫' -> '.'
+    norm_text = norm_text.replace("\u066b", ".")
+    # Normalize Persian decimal slash ONLY when preceded by non-digit and followed by 1-2 digits + unit/%
+    norm_text = re.sub(
+        r'(?<!\d)(\d{1,2})/(\d{1,2})(?=\s*(?:%|٪|درصد|mg|mcg|g|cm|mm|ml|iu|miu|ng|pg|mmol|meq|mosm|kg))',
+        r'\1.\2',
+        norm_text,
+    )
     # Normalize digit-grouping commas (10,000 or 10،000 -> 10000)
     norm_text = re.sub(r'(?<=\d)[,\u060C](?=\d{3}(?!\d))', '', norm_text)
-    # Convert 'هزار' to '000' after digits (e.g. 10 هزار -> 10000)
-    norm_text = re.sub(r'(\d+)\s*هزار', r'\g<1>000', norm_text)
+    # Safe thousand conversion (handles both 10 هزار -> 10000 and 10.5 هزار -> 10500)
+    def _expand_hezar(m: re.Match) -> str:
+        val = float(m.group(1)) * 1000
+        return str(int(val)) if val.is_integer() else str(val)
+    norm_text = re.sub(r'(\d+(?:\.\d+)?)\s*هزار', _expand_hezar, norm_text)
+
+    # 0. Clinical Inequalities (<, >, <=, >= and Persian equivalents)
+    inequalities: set = set()
+    for op, val in re.findall(r'(<=|>=|≤|≥|<|>)\s*(\d+(?:\.\d+)?)', norm_text):
+        op_norm = "<=" if op in ("<=", "≤") else (">=" if op in (">=", "≥") else op)
+        inequalities.add(f"{op_norm} {val}")
+    fa_ineq_map = [
+        (r'(?:کمتر\s+یا\s+مساوی|مساوی\s+یا\s+کمتر|حداکثر)\s*(?:از\s*)?(\d+(?:\.\d+)?)', "<="),
+        (r'(?:بیشتر\s+یا\s+مساوی|مساوی\s+یا\s+بیشتر|حداقل)\s*(?:از\s*)?(\d+(?:\.\d+)?)', ">="),
+        (r'(?:کمتر\s+از|زیرِ?|پایین[\s\u200c]?تر\s+از)\s*(\d+(?:\.\d+)?)', "<"),
+        (r'(?:بیشتر\s+از|بیش\s+از|بالایِ?|بالاتر\s+از|فراتر\s+از)\s*(\d+(?:\.\d+)?)', ">"),
+    ]
+    for pat, op_norm in fa_ineq_map:
+        for val in re.findall(pat, norm_text):
+            inequalities.add(f"{op_norm} {val}")
     
     # 1. Percentages
     pct_matches = re.findall(r'(\d+(?:\.\d+)?)\s*(?:%|٪|درصد)', norm_text)
     percentages = {f"{m}%" for m in pct_matches}
     
-    # 2. Dosages & medical quantities (including clinical sizes cm/mm)
-    dosage_pattern = r'(\d+(?:\.\d+)?)\s*(mg|mcg|μg|ug|g|gr|ml|cc|iu|meq|cm|mm|میلی[\s‌]گرم|میکروگرم|گرم|سی[\s‌]سی|واحد|سانتی[\s‌]متر|سانتیمتر|میلی[\s‌]متر|میلیمتر)'
+    # 2. Dosages & medical quantities (including clinical sizes cm/mm and weight-based dosing)
+    dosage_pattern = (
+        r'(\d+(?:\.\d+)?)\s*('
+        r'mg/kg/day|mg/kg|mcg/kg/min|'
+        r'mg|mcg|μg|µg|ug|g|gr|ml|cc|iu|meq|cm|mm|'
+        r'میلی[\s\u200c]?گرم[\s\u200c]+بر[\s\u200c]+کیلوگرم|'
+        r'میلی[\s\u200c]?گرم|میکروگرم|گرم|سی[\s\u200c]?سی|واحد|'
+        r'سانتی[\s\u200c]?متر|سانتیمتر|میلی[\s\u200c]?متر|میلیمتر)'
+    )
     dosages = set()
     for val, unit in re.findall(dosage_pattern, norm_text):
         unit_clean = unit.replace(" ", "").replace("\u200c", "")
-        if unit_clean in ("میلیگرم", "mg"):
+        if unit_clean in ("میلیگرمبرکیلوگرم", "mg/kg"):
+            norm_unit = "mg/kg"
+        elif unit_clean == "mg/kg/day":
+            norm_unit = "mg/kg/day"
+        elif unit_clean == "mcg/kg/min":
+            norm_unit = "mcg/kg/min"
+        elif unit_clean in ("میلیگرم", "mg"):
             norm_unit = "mg"
-        elif unit_clean in ("میکروگرم", "mcg", "μg", "ug"):
+        elif unit_clean in ("میکروگرم", "mcg", "μg", "µg", "ug"):
             norm_unit = "mcg"
         elif unit_clean in ("گرم", "g", "gr"):
             norm_unit = "g"
@@ -1659,13 +1776,38 @@ def extract_clinical_facts(text: str) -> dict:
     for sys_bp, dia_bp in bp_matches:
         lab_values.add(f"{sys_bp}/{dia_bp} mmhg")
         
-    # Single lab units
-    lab_unit_pat = r'(\d+(?:\.\d+)?)\s*(mmhg|mmol/l|meq/l|mg/dl|°\s*c|c\b|درجه|سانتی[\s‌]گراد)'
+    # Single lab units (expanded clinical units + Persian equivalents)
+    lab_unit_pat = (
+        r'(\d+(?:\.\d+)?)\s*('
+        r'mmhg|mmol/l|meq/l|mg/dl|'
+        r'miu/l|uiu/ml|µiu/ml|μiu/ml|'
+        r'ng/ml|ng/dl|pg/ml|ug/dl|µg/dl|μg/dl|mcg/dl|'
+        r'u/l|iu/l|g/dl|g/l|ml/min|mosm/kg|mosm/l|'
+        r'kg/m2|kg/m²|mm/hr|ms\b|bpm\b|cells/µl|cells/μl|cells/ul|'
+        r'میلی[\s\u200c]?گرم[\s\u200c]+بر[\s\u200c]+دسی[\s\u200c]?لیتر|'
+        r'گرم[\s\u200c]+بر[\s\u200c]+دسی[\s\u200c]?لیتر|'
+        r'میلی[\s\u200c]?اسمول|'
+        r'میلی[\s\u200c]?لیتر[\s\u200c]+در[\s\u200c]+دقیقه|'
+        r'°\s*c|c\b|درجه|سانتی[\s\u200c]?گراد)'
+    )
     for val, unit in re.findall(lab_unit_pat, norm_text):
-        if "c" in unit or "درجه" in unit or "سانتی" in unit:
+        u_clean = unit.replace(" ", "").replace("\u200c", "").replace("µ", "u").replace("μ", "u")
+        if "c" == u_clean or "درجه" in u_clean or "سانتی" in u_clean or "°c" in u_clean:
             lab_values.add(f"{val} c")
+        elif "میلیگرمبردسیلیتر" in u_clean:
+            lab_values.add(f"{val} mg/dl")
+        elif "گرمبردسیلیتر" in u_clean:
+            lab_values.add(f"{val} g/dl")
+        elif "میلیاسمول" in u_clean:
+            lab_values.add(f"{val} mosm/kg")
+        elif "میلیلیتررددقیقه" in u_clean or "میلیلیتردردقیقه" in u_clean:
+            lab_values.add(f"{val} ml/min")
+        elif u_clean == "kg/m²":
+            lab_values.add(f"{val} kg/m2")
+        elif u_clean == "mcg/dl":
+            lab_values.add(f"{val} ug/dl")
         else:
-            lab_values.add(f"{val} {unit}")
+            lab_values.add(f"{val} {u_clean}")
             
     # 4. Numeric clinical ranges (e.g. 5-10, 5 الی 10, 2 تا 4, 0.5-2)
     range_matches = re.findall(r'(?<!\w)(\d+(?:\.\d+)?)\s*(?:-|الی|تا)\s*(\d+(?:\.\d+)?)(?!\w)', norm_text)
@@ -1695,8 +1837,59 @@ def extract_clinical_facts(text: str) -> dict:
         "ranges": ranges,
         "ratios": ratios,
         "cohort_ages": cohort_ages,
-        "numbers": numbers
+        "numbers": numbers,
+        "inequalities": inequalities,
     }
+
+
+def detect_inequality_polarity_reversals(
+    raw_inequalities: Set[str],
+    trans_inequalities: Set[str],
+) -> tuple[List[str], List[str]]:
+    """
+    Detect inequality polarity reversals between raw and translated clinical facts.
+    Returns (hard_reversals, soft_boundary_diffs):
+    - hard_reversals: > / >= flipped to < / <= (or vice versa) for the same numeric cutoff.
+    - soft_boundary_diffs: < vs <= or > vs >= boundary change for the same numeric cutoff.
+    """
+    hard_reversals: List[str] = []
+    soft_diffs: List[str] = []
+    if not raw_inequalities or not trans_inequalities:
+        return hard_reversals, soft_diffs
+
+    def _parse(ineq_set: Set[str]) -> dict[str, Set[str]]:
+        by_val: dict[str, Set[str]] = {}
+        for item in ineq_set:
+            parts = item.split(maxsplit=1)
+            if len(parts) == 2:
+                op, v = parts
+                try:
+                    v_norm = str(float(v))
+                except ValueError:
+                    v_norm = v
+                by_val.setdefault(v_norm, set()).add(op)
+        return by_val
+
+    raw_map = _parse(raw_inequalities)
+    trans_map = _parse(trans_inequalities)
+
+    for v_norm, r_ops in sorted(raw_map.items()):
+        t_ops = trans_map.get(v_norm, set())
+        if not t_ops:
+            continue
+        for r_op in sorted(r_ops):
+            if r_op in t_ops:
+                continue
+            r_dir = ">" if r_op in (">", ">=") else "<"
+            opp_ops = ("<", "<=") if r_dir == ">" else (">", ">=")
+            same_dir_ops = (">", ">=") if r_dir == ">" else ("<", "<=")
+            if any(o in t_ops for o in opp_ops) and not any(o in t_ops for o in same_dir_ops):
+                matched_opp = next(o for o in opp_ops if o in t_ops)
+                hard_reversals.append(f"raw '{r_op} {v_norm}' reversed to '{matched_opp} {v_norm}'")
+            elif any(o in t_ops for o in same_dir_ops):
+                matched_same = next(o for o in same_dir_ops if o in t_ops)
+                soft_diffs.append(f"raw '{r_op} {v_norm}' shifted to '{matched_same} {v_norm}'")
+    return hard_reversals, soft_diffs
 
 def compare_clinical_facts(audio_facts: dict, slide_facts: dict) -> dict:
     """
@@ -2027,6 +2220,133 @@ def clean_pamphlet_voice(text: str) -> str:
     return cleaned.strip()
 
 
+CLINICAL_NEGATION_AND_CAVEAT_MARKERS = {
+    "نباید", "ممنوع", "کنترااندیکه", "کنترااندیکاسیون", "منع مصرف", "مطلقا", "مطلقاً",
+    "برخلاف", "برعکس", "استثنا", "استثناء", "به‌جز", "به جز", "مگر", "حتماً", "حتما",
+    "الزاماً", "الزاما", "اورژانس", "اورژانسی", "کشنده", "خطرناک", "تله", "امتحانی",
+    "اشتباه", "نادرست", "نیست", "نمی‌شود", "نمی‌گردد", "ندارد", "ندارند", "ناشتا",
+    "قبل از غذا", "بعد از غذا", "معده خالی", "الزامی", "ضروری", "بارداری", "حاملگی", "شیردهی", "کودکان", "سالمندان",
+    "contraindicated", "never", "avoid", "except", "unless", "fatal", "emergency", "caveat",
+}
+
+_NORMALIZED_CAVEAT_MARKERS = {normalize_for_matching(m) for m in CLINICAL_NEGATION_AND_CAVEAT_MARKERS}
+
+
+def _has_clinical_negation_or_caveat(text: str, slide_text_norm: str = "") -> bool:
+    """Return True if text contains a clinical negation/caveat marker not already in slide_text_norm."""
+    if not text:
+        return False
+    norm_t = normalize_for_matching(text)
+    t_tokens = set(norm_t.split())
+    sl_tokens = set(slide_text_norm.split()) if slide_text_norm else set()
+    for marker in _NORMALIZED_CAVEAT_MARKERS:
+        if not marker:
+            continue
+        if " " in marker:
+            if marker in norm_t and marker not in slide_text_norm:
+                return True
+        else:
+            if marker in t_tokens and marker not in sl_tokens:
+                return True
+    return False
+
+
+def _extract_table_texts(td: Any) -> List[str]:
+    """Extract cell/header strings from table_data in either dict or 2D list format."""
+    texts: List[str] = []
+    if not td:
+        return texts
+    if isinstance(td, dict):
+        for h in td.get("headers", []) or []:
+            if h is not None:
+                texts.append(str(h))
+        rows = td.get("rows") or td.get("items") or []
+        for r in rows:
+            if isinstance(r, dict):
+                for key in ("cols", "cells"):
+                    for c in r.get(key, []) or []:
+                        if c is not None:
+                            texts.append(str(c))
+                if r.get("text"):
+                    texts.append(str(r["text"]))
+                if not any(k in r for k in ("cols", "cells", "text")):
+                    for v in r.values():
+                        if v is not None:
+                            texts.append(str(v))
+            elif isinstance(r, (list, tuple)):
+                for c in r:
+                    if c is not None:
+                        texts.append(str(c))
+            elif r is not None:
+                texts.append(str(r))
+    elif isinstance(td, (list, tuple)):
+        for t_row in td:
+            if isinstance(t_row, (list, tuple)):
+                texts.extend(str(c) for c in t_row if c is not None)
+            elif isinstance(t_row, dict):
+                texts.extend(_extract_table_texts(t_row))
+            elif t_row is not None:
+                texts.append(str(t_row))
+    return texts
+
+
+def detect_lecture_termination_slide(slides_sorted: list) -> Optional[int]:
+    """
+    Detect the slide number where the professor actually ended the lecture.
+    - Definitive phrases ('آخرین اسلاید', 'پایان جلسه', 'اتمام درس', 'خداحافظ', etc.) count at any slide
+      unless a later slide has an advancing audio timestamp.
+    - Position-dependent greetings ('خسته نباشید', 'موفق باشید') only count in the second half of the deck
+      (s_num >= max(3, int(total_slides * 0.50))) when no later slide has an advancing audio timestamp.
+    Returns the LAST valid termination slide_number, or None.
+    """
+    if not slides_sorted:
+        return None
+    total_slides = len(slides_sorted)
+    definitive_phrases = [
+        "آخرین اسلاید", "آخرین اسلایدم", "پایان جلسه", "اتمام درس", "اتمام این جلسه", "خداحافظ"
+    ]
+    position_dependent_phrases = ["خسته نباشید", "موفق باشید"]
+
+    def _slide_times(s_obj: dict) -> tuple[Optional[int], Optional[int]]:
+        rng = (s_obj.get("audio_time_range") or "").strip()
+        if not rng or s_obj.get("is_skipped") or s_obj.get("unvoiced"):
+            return None, None
+        m = re.findall(r'(\d{1,2}:\d{2}(?::\d{2})?)', rng)
+        if not m:
+            return None, None
+        st = parse_time_to_seconds(m[0])
+        en = parse_time_to_seconds(m[-1]) if len(m) > 1 else st
+        return st, en
+
+    times_list = [_slide_times(s) for s in slides_sorted]
+    last_valid_term: Optional[int] = None
+
+    for idx, s_obj in enumerate(slides_sorted):
+        if not isinstance(s_obj, dict):
+            continue
+        s_num = int(s_obj.get("slide_number", 0) or 0)
+        spk = s_obj.get("spoken_lecture", "") or ""
+        has_def = any(tp in spk for tp in definitive_phrases)
+        has_pos = any(tp in spk for tp in position_dependent_phrases)
+        if not has_def and not has_pos:
+            continue
+        if not has_def and s_num < max(3, int(total_slides * 0.50)):
+            continue
+
+        cur_st, cur_en = times_list[idx]
+        cur_ref = cur_en if cur_en is not None else (cur_st if cur_st is not None else 0)
+        has_subsequent_advancing_audio = False
+        for j in range(idx + 1, total_slides):
+            nxt_st, nxt_en = times_list[j]
+            if nxt_st is not None and nxt_st > cur_ref:
+                has_subsequent_advancing_audio = True
+                break
+        if not has_subsequent_advancing_audio:
+            last_valid_term = s_num
+
+    return last_valid_term
+
+
 def prune_redundant_slide_reading(slide_obj: dict, raw_slide: Optional[dict] = None) -> str:
     """
     Subtractive Spoken Lecture Deduplication Engine:
@@ -2069,7 +2389,7 @@ def prune_redundant_slide_reading(slide_obj: dict, raw_slide: Optional[dict] = N
     slide_bullets = []
     for b in slide_obj.get("bullets", []):
         if isinstance(b, dict):
-            slide_bullets.append((b.get("lead", ""), b.get("text", "")))
+            slide_bullets.append((b.get("lead", ""), b.get("text") or b.get("body") or ""))
         elif isinstance(b, str):
             b_lead, b_text = split_structured_lead(b)
             slide_bullets.append((b_lead, b_text))
@@ -2078,7 +2398,7 @@ def prune_redundant_slide_reading(slide_obj: dict, raw_slide: Optional[dict] = N
     if isinstance(raw, dict):
         for b in raw.get("bullets", []):
             if isinstance(b, dict):
-                slide_bullets.append((b.get("lead", ""), b.get("text", "")))
+                slide_bullets.append((b.get("lead", ""), b.get("text") or b.get("body") or ""))
             elif isinstance(b, str):
                 b_lead, b_text = split_structured_lead(b)
                 slide_bullets.append((b_lead, b_text))
@@ -2086,21 +2406,16 @@ def prune_redundant_slide_reading(slide_obj: dict, raw_slide: Optional[dict] = N
     slide_parts = [slide_obj.get("title", ""), slide_obj.get("title_fa", "")]
     for l, t in slide_bullets:
         slide_parts.append(f"{l} {t}")
-    for t_row in slide_obj.get("table_data", []):
-        if isinstance(t_row, list):
-            slide_parts.extend(str(c) for c in t_row)
-        elif isinstance(t_row, dict):
-            slide_parts.extend(str(v) for v in t_row.values())
+    slide_parts.extend(_extract_table_texts(slide_obj.get("table_data")))
 
     if isinstance(raw, dict):
         slide_parts.append(raw.get("title", ""))
-        for t_row in raw.get("table_data", []):
-            if isinstance(t_row, list):
-                slide_parts.extend(str(c) for c in t_row)
-            elif isinstance(t_row, dict):
-                slide_parts.extend(str(v) for v in t_row.values())
+        slide_parts.extend(_extract_table_texts(raw.get("table_data")))
+        for rt in raw.get("raw_tables", []) or []:
+            slide_parts.extend(_extract_table_texts(rt))
 
     slide_text = " ".join(p for p in slide_parts if p)
+    norm_slide_text = normalize_for_matching(slide_text)
     slide_substantive = extract_substantive_tokens(slide_text)
     slide_facts = extract_clinical_facts(slide_text)
     slide_numbers = set().union(
@@ -2127,15 +2442,24 @@ def prune_redundant_slide_reading(slide_obj: dict, raw_slide: Optional[dict] = N
                 break
         if t_stem in slide_substantive:
             return True
+        if evaluate_concept_overlap({tok}, slide_substantive, slide_text):
+            return True
         for st in slide_substantive:
-            if tok in st or st in tok:
-                return True
             st_stem = st
             for sfx in ("ی", "ها", "های", "ان", "ات"):
                 if st_stem.endswith(sfx) and len(st_stem) > len(sfx) + 2:
                     st_stem = st_stem[:-len(sfx)]
                     break
             if t_stem == st_stem:
+                return True
+            # Allow minor Persian prefix/suffix inflection only for words >= 5 chars and length diff <= 2
+            if (
+                len(tok) >= 5
+                and len(st) >= 5
+                and abs(len(tok) - len(st)) <= 2
+                and any("\u0600" <= c <= "\u06ff" for c in tok)
+                and (tok.startswith(st) or st.startswith(tok))
+            ):
                 return True
         return False
 
@@ -2169,11 +2493,33 @@ def prune_redundant_slide_reading(slide_obj: dict, raw_slide: Optional[dict] = N
 
     def has_novel_clinical_entity(text: str, sl_text: str) -> bool:
         norm_sl = normalize_for_matching(sl_text)
+        norm_txt = normalize_for_matching(text)
+        txt_tokens = set(norm_txt.split())
+        sl_tokens = set(norm_sl.split())
         for pat in DIAGNOSTIC_OR_DRUG_PATTERNS:
             match = re.search(pat, text, re.IGNORECASE)
             if match:
                 matched_term = normalize_for_matching(match.group(0))
                 if matched_term not in norm_sl:
+                    return True
+        for drug in PERSIAN_PHARMA_INTERVENTIONS:
+            if not drug or len(drug) < 3:
+                continue
+            if " " in drug:
+                if drug in norm_txt and drug not in norm_sl:
+                    return True
+            else:
+                if drug in txt_tokens and drug not in sl_tokens:
+                    return True
+        for term in UNIFIED_SPECIFIC_MEDICAL_TERMS.keys():
+            norm_term = normalize_for_matching(term)
+            if not norm_term or len(norm_term) < 3:
+                continue
+            if " " in norm_term:
+                if norm_term in norm_txt and norm_term not in norm_sl:
+                    return True
+            else:
+                if norm_term in txt_tokens and norm_term not in sl_tokens:
                     return True
         return False
 
@@ -2193,7 +2539,11 @@ def prune_redundant_slide_reading(slide_obj: dict, raw_slide: Optional[dict] = N
             sp_facts.get("ranges", set()),
             sp_facts.get("lab_values", set()),
         )
-        has_novel_fact = bool(sp_numbers - slide_numbers) or has_novel_clinical_entity(spoken, slide_text)
+        has_novel_fact = (
+            bool(sp_numbers - slide_numbers)
+            or has_novel_clinical_entity(spoken, slide_text)
+            or _has_clinical_negation_or_caveat(spoken, norm_slide_text)
+        )
 
         if not has_pearl and not has_novel_fact:
             bullet_concepts = []
@@ -2207,7 +2557,7 @@ def prune_redundant_slide_reading(slide_obj: dict, raw_slide: Optional[dict] = N
             covered_bullets = sum(1 for b_c in bullet_concepts if any(c in spoken_norm for c in b_c))
             if bullet_concepts and (covered_bullets == len(bullet_concepts) or (covered_bullets / len(bullet_concepts) >= 0.70)):
                 sp_toks = {normalize_for_matching(t) for t in extract_substantive_tokens(spoken)}
-                uncovered = {t for t in sp_toks if t not in GENERIC_PARAPHRASE_TOKENS and not any(t in st or st in t for st in normalize_for_matching(slide_text).split())}
+                uncovered = {t for t in sp_toks if t not in GENERIC_PARAPHRASE_TOKENS and not is_token_covered(t)}
                 if len(uncovered) <= 2:
                     return ""
 
@@ -2230,23 +2580,43 @@ def prune_redundant_slide_reading(slide_obj: dict, raw_slide: Optional[dict] = N
 
         lead, body = split_structured_lead(line)
 
-        # Check lead anchor match against slide bullet leads
-        if lead and not has_marker and not novel_numbers and not has_entity:
-            norm_lead = clean_lead_anchor(lead)
-            matched_lead = False
-            for b_lead, b_text in slide_bullets:
-                norm_b_lead = clean_lead_anchor(b_lead)
-                lead_tokens = set(norm_lead.split())
-                b_lead_tokens = set(norm_b_lead.split())
-                common_lead = lead_tokens & b_lead_tokens
-                if norm_lead in norm_b_lead or norm_b_lead in norm_lead or (len(common_lead) >= 1 and any(len(t) > 2 for t in common_lead)):
-                    matched_lead = True
-                    break
-            if matched_lead:
-                # Redundant bullet paraphrase - omit!
-                continue
+        # If a lead matches a slide bullet lead, NEVER blindly drop the whole paragraph;
+        # check body coverage + clinical caveat/negation/entity guards.
+        if lead and not body.strip():
+            continue
 
-        # Sentence-level check for lines without leads or non-matching leads
+        GENERIC_SECTION_LEADS = {
+            normalize_for_matching(g) for g in (
+                "درمان", "درمان دارویی", "درمان جراحی", "تشخیص", "عوارض", "علائم",
+                "پیش‌آگهی", "پیش آگهی", "اپیدمیولوژی", "علل", "اتیولوژی", "کلیات",
+                "یافته", "یافته‌ها", "مدیریت", "ارزیابی", "اقدامات", "اندیکاسیون",
+                "کنترااندیکاسیون", "نکته", "نکات", "مراقبت", "پیگیری",
+            )
+        }
+        if lead and not has_marker and not novel_numbers and not has_entity and not _has_clinical_negation_or_caveat(line, norm_slide_text):
+            norm_lead = clean_lead_anchor(lead)
+            is_generic_lead = norm_lead in GENERIC_SECTION_LEADS
+            matched_lead = False
+            if not is_generic_lead:
+                for b_lead, _ in slide_bullets:
+                    norm_b_lead = clean_lead_anchor(b_lead)
+                    if not norm_b_lead:
+                        continue
+                    lead_tokens = set(norm_lead.split())
+                    b_lead_tokens = set(norm_b_lead.split())
+                    common_lead = lead_tokens & b_lead_tokens
+                    if norm_lead in norm_b_lead or norm_b_lead in norm_lead or (len(common_lead) >= 1 and any(len(t) > 2 for t in common_lead)):
+                        matched_lead = True
+                        break
+            if matched_lead:
+                body_toks = extract_substantive_tokens(body)
+                if not body_toks:
+                    continue
+                body_covered = {t for t in body_toks if is_token_covered(t)}
+                if len(body_covered) >= 1:
+                    continue
+
+        # Sentence-level check for lines (with or without leads)
         target_text = body if lead else line
         sentences = [s.strip() for s in re.split(r'(?<!\d)[.!?؛\?](?!\d)\s*', target_text) if s.strip()]
         if not sentences:
@@ -2265,13 +2635,15 @@ def prune_redundant_slide_reading(slide_obj: dict, raw_slide: Optional[dict] = N
             )
             s_novel_numbers = sent_numbers - slide_numbers
             s_has_entity = has_novel_clinical_entity(sent, slide_text)
+            s_has_caveat = _has_clinical_negation_or_caveat(sent, norm_slide_text)
 
-            if not has_marker and not s_novel_numbers and not s_has_entity:
+            if not has_marker and not s_novel_numbers and not s_has_entity and not s_has_caveat:
                 covered_toks = {t for t in sent_toks if is_token_covered(t)}
                 novel_toks = {t for t in (sent_toks - covered_toks) if normalize_for_matching(t) not in GENERIC_PARAPHRASE_TOKENS}
-                if len(sent_toks) > 0 and len(covered_toks) / len(sent_toks) >= 0.50 and len(novel_toks) <= 1:
+                cov_ratio = (len(covered_toks) / len(sent_toks)) if sent_toks else 0.0
+                if len(sent_toks) >= 2 and cov_ratio >= 0.75 and len(novel_toks) == 0:
                     continue
-                if len(novel_toks) == 0 and len(covered_toks) >= 2:
+                if len(sent_toks) >= 6 and cov_ratio >= 0.80 and len(novel_toks) <= 1:
                     continue
 
             kept_sentences.append(sent)

@@ -301,6 +301,7 @@ def extract_pptx(pptx_path, img_dir=None):
         slide_num = idx + 1
         title = ""
         text_lines = []
+        raw_tables = []
         has_tables = False
         has_images = False
         has_charts = False
@@ -309,9 +310,16 @@ def extract_pptx(pptx_path, img_dir=None):
         standalone_fig_path = None
         fig_paths = []
         image_extraction_error = False
-        
-        # Check shapes (recursively unrolling group shapes)
-        for shape in iter_slide_shapes(slide.shapes):
+
+        # Collect and sort shapes spatially (top-to-bottom, left-to-right)
+        all_shapes = list(iter_slide_shapes(slide.shapes))
+        shapes_sorted = sorted(
+            all_shapes,
+            key=lambda s: (round((getattr(s, "top", 0) or 0) / 180000), getattr(s, "left", 0) or 0),
+        )
+
+        # Pass 1: Extract text_frames, native tables (raw_tables), charts, and SmartArt
+        for shape in shapes_sorted:
             if shape.has_text_frame:
                 for p in shape.text_frame.paragraphs:
                     t = sanitize_presentation_text(p.text.strip())
@@ -321,13 +329,30 @@ def extract_pptx(pptx_path, img_dir=None):
                             title = t
             if shape.has_table:
                 has_tables = True
-                for row in shape.table.rows:
+                t_rows = list(shape.table.rows)
+                if t_rows:
+                    headers = [
+                        sanitize_presentation_text(c.text.strip().replace("\n", " "))
+                        for c in t_rows[0].cells
+                    ]
+                    data_rows = [
+                        [
+                            sanitize_presentation_text(c.text.strip().replace("\n", " "))
+                            for c in row.cells
+                        ]
+                        for row in t_rows[1:]
+                    ]
+                    raw_tables.append({"headers": headers, "rows": data_rows})
+                for row in t_rows:
                     row_txt = [sanitize_presentation_text(cell.text.strip().replace("\n", " ")) for cell in row.cells]
                     text_lines.append(" | ".join(row_txt))
             if getattr(shape, "has_chart", False):
                 has_charts = True
             if shape.shape_type == getattr(MSO_SHAPE_TYPE, "SMART_ART", 14):
                 has_smartart = True
+
+        # Pass 2: Extract pictures in spatial order with complete text_lines for accurate is_full_bg
+        for shape in shapes_sorted:
             if shape.shape_type == MSO_SHAPE_TYPE.PICTURE or hasattr(shape, "image"):
                 # Multi-criteria filtering: skip tiny icons/bullets & full-slide template backgrounds behind text
                 img_w, img_h = 0, 0
@@ -377,6 +402,16 @@ def extract_pptx(pptx_path, img_dir=None):
                         except Exception as e:
                             sys.stderr.write(f"WARNING: Failed to extract shape image on slide {slide_num}: {e}\n")
                             image_extraction_error = True
+
+        # Extract Speaker Notes separately (never mixed into text_lines)
+        speaker_notes = ""
+        if getattr(slide, "has_notes_slide", False):
+            try:
+                notes_tf = slide.notes_slide.notes_text_frame
+                if notes_tf and notes_tf.text:
+                    speaker_notes = sanitize_presentation_text(notes_tf.text.strip())
+            except Exception:
+                pass
 
         composite_fig_path = None
         if len(fig_paths) > 1 and img_dir:
@@ -466,6 +501,8 @@ def extract_pptx(pptx_path, img_dir=None):
             "slide_number": slide_num,
             "title_raw": title or f"Slide {slide_num}",
             "text_lines": text_lines,
+            "raw_tables": raw_tables,
+            "speaker_notes": speaker_notes,
             "ocr_text_lines": ocr_lines,
             "has_images": has_images,
             "has_standalone_figure": has_standalone_figure,
@@ -508,7 +545,7 @@ def extract_pdf(pdf_path, img_dir=None):
         
     for idx, page in enumerate(doc):
         slide_num = idx + 1
-        text = page.get_text()
+        text = page.get_text("text", sort=True)
         raw_lines = [sanitize_presentation_text(line.strip()) for line in text.split("\n") if line.strip()]
         
         total_chars = sum(len(line) for line in raw_lines)
@@ -545,16 +582,19 @@ def extract_pdf(pdf_path, img_dir=None):
                     if w >= 800 and h >= 600 and abs((w / h) - (page_w / page_h)) < 0.15:
                         continue
                         
-                substantive_images.append((xref, base_img))
+                y0_pos = rects[0].y0 if rects else float("inf")
+                substantive_images.append((y0_pos, xref, base_img))
             except Exception:
                 pass
+
+        substantive_images.sort(key=lambda item: item[0])
 
         # Standalone embedded figure extraction
         standalone_fig_path = None
         has_standalone_figure = False
         fig_paths = []
         if img_dir and substantive_images:
-            for s_idx, (xref_to_extract, base_info) in enumerate(substantive_images):
+            for s_idx, (_y0, xref_to_extract, base_info) in enumerate(substantive_images):
                 try:
                     pix_fig = pymupdf.Pixmap(doc, xref_to_extract)
                     if pix_fig.n >= 5:
@@ -595,10 +635,23 @@ def extract_pdf(pdf_path, img_dir=None):
         # Detect tables (PyMuPDF built-in table finder + text heuristics)
         has_tables = False
         has_image_table = False
+        raw_tables = []
         try:
             tabs = page.find_tables()
             if tabs and len(tabs.tables) > 0:
                 has_tables = True
+                if len(raw_lines) > 0:
+                    for tab in tabs.tables:
+                        extracted = tab.extract() or []
+                        cleaned_rows = [
+                            [sanitize_presentation_text((c or "").strip().replace("\n", " ")) for c in row]
+                            for row in extracted
+                        ]
+                        if cleaned_rows:
+                            raw_tables.append({
+                                "headers": cleaned_rows[0],
+                                "rows": cleaned_rows[1:],
+                            })
         except Exception:
             pass
             
@@ -665,6 +718,7 @@ def extract_pdf(pdf_path, img_dir=None):
             "slide_number": slide_num,
             "title_raw": title,
             "text_lines": raw_lines,
+            "raw_tables": raw_tables,
             "ocr_text_lines": ocr_lines,
             "has_images": has_images,
             "has_standalone_figure": has_standalone_figure,

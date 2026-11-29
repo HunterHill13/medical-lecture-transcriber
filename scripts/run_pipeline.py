@@ -195,6 +195,7 @@ def cmd_partition(args):
         "--halo-size", str(args.halo_size),
         "--img-dir", args.img_dir,
         "--chunks-manifest", args.chunks_manifest,
+        "--transcripts-dir", args.transcripts_dir,
     ]
     return 0 if run_cmd(cmd, f"Partitioning {args.raw} into isolated subagent batches (batch_size={args.batch_size}, halo={args.halo_size})") else 1
 
@@ -223,6 +224,16 @@ def cmd_qa_check(args):
     if getattr(args, "require_report", False):
         cmd.append("--require-report")
     return 0 if run_cmd(cmd, "Running QA Critic Target Preflight & Audit Report Check") else 1
+
+
+def cmd_validate_shard(args):
+    script = os.path.join(SCRIPTS_DIR, "batch_orchestrator.py")
+    cmd = get_py_runner() + [
+        script, "validate-shard",
+        "--raw-batch", args.raw_batch,
+        "--shard", args.shard,
+    ]
+    return 0 if run_cmd(cmd, f"Validating shard {args.shard} against {args.raw_batch}") else 1
 
 def cmd_verify_slides(args):
     raw = args.raw or "raw_slides.json"
@@ -404,7 +415,7 @@ def main():
     p_chunk.add_argument("--output-dir", default="./chunks", help="Output chunks directory")
     p_chunk.add_argument("--chunk-len", type=int, default=540, help="Chunk length in seconds (default 540)")
     p_chunk.add_argument("--overlap", type=int, default=10, help="Chunk overlap in seconds (default 10)")
-    p_chunk.add_argument("--bitrate", default="48k", help="Audio bitrate")
+    p_chunk.add_argument("--bitrate", default="32k", help="Audio bitrate (default 32k)")
     p_chunk.add_argument("--duration", type=float, default=None, help="Explicit total duration")
 
     # transcribe
@@ -423,6 +434,7 @@ def main():
     p_partition.add_argument("--halo-size", type=int, default=1, help="Number of read-only context halo slides (default 1)")
     p_partition.add_argument("--img-dir", default="slide_images", help="Slide images directory")
     p_partition.add_argument("--chunks-manifest", default="chunks_manifest.json", help="Audio chunks manifest path")
+    p_partition.add_argument("--transcripts-dir", default="transcripts", help="Directory containing partXX.txt transcripts")
 
     # merge-batches
     p_merge = subparsers.add_parser("merge-batches", help="Validate and merge parallel subagent batch shards into translated_slides.json")
@@ -440,6 +452,11 @@ def main():
     p_qa.add_argument("--qa-report", default="qa_audit_report.json", help="Path to QA Critic Subagent JSON report")
     p_qa.add_argument("--require-report", action="store_true", help="Fail with exit code 1 if qa_audit_report.json is missing or not PASSED")
 
+    # validate-shard
+    p_val_shard = subparsers.add_parser("validate-shard", help="Fast local validation of a translated batch shard before merge")
+    p_val_shard.add_argument("--raw-batch", required=True, help="Path to batches/batch_XX_YY_raw.json")
+    p_val_shard.add_argument("--shard", required=True, help="Path to batches/translated_batch_XX_YY.json")
+
     # verify-slides
     p_vslides = subparsers.add_parser("verify-slides", help="Validate slide alignment and index invariance")
     p_vslides.add_argument("--raw", default="raw_slides.json", help="Path to raw_slides.json")
@@ -447,6 +464,7 @@ def main():
     p_vslides.add_argument("--auto-fix", action="store_true", help="Auto-fix missing slide gaps")
     p_vslides.add_argument("--ref-corpus", help="Optional path to reference book corpus for ref_note grounding verification")
     p_vslides.add_argument("--img-dir", default=None, help="Directory containing slide images for visual asset audit")
+    p_vslides.add_argument("--allow-review", action="store_true", help="Allow review-eligible issues to pass with warnings")
 
     # verify-lecture
     p_vlecture = subparsers.add_parser("verify-lecture", help="Validate audio timestamps and substantive density")
@@ -529,7 +547,7 @@ def main():
     p_all.add_argument("--output-dir", default="./chunks")
     p_all.add_argument("--chunk-len", type=int, default=540)
     p_all.add_argument("--overlap", type=int, default=10)
-    p_all.add_argument("--bitrate", default="48k")
+    p_all.add_argument("--bitrate", default="32k")
     p_all.add_argument("--duration", type=float, default=None)
     p_all.add_argument("--raw", default="raw_slides.json")
     p_all.add_argument("--translated", default="translated_slides.json")
@@ -561,6 +579,8 @@ def main():
             sys.exit(cmd_merge_batches(args))
         elif args.command == "qa-check":
             sys.exit(cmd_qa_check(args))
+        elif args.command == "validate-shard":
+            sys.exit(cmd_validate_shard(args))
         elif args.command == "verify-slides":
             sys.exit(cmd_verify_slides(args))
         elif args.command == "verify-lecture":

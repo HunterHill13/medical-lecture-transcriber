@@ -1,6 +1,3 @@
-def to_persian_num(n) -> str:
-    return str(n).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
-
 #!/usr/bin/env python3
 """
 create_slide_pamphlet.py: Builds a modern, publication-grade Persian medical
@@ -54,8 +51,13 @@ from text_utils import (
     extract_start_timestamp,
     clean_lecture_parentheses,
     clean_pamphlet_voice,
-    split_structured_lead
+    split_structured_lead,
+    REF_NOTE_SUPPRESSION_WORD_THRESHOLD,
 )
+
+
+def to_persian_num(n) -> str:
+    return str(n).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
 
 def convert_image_to_png(src_path: str, dst_path: str = None) -> str:
     """
@@ -282,7 +284,10 @@ def _render_bidi_line(p, text_line, font_name="Dubai", size_pt=10.5, bold=False,
         rf'|[→⇌⇄≥≤≈≠×°µ·])'
     )
     tokens = re.split(pattern, text_line)
-    for tok in tokens:
+    _NO_SPACE_BEFORE_CLOSING = set("،.؛:!?؟)]»\"',;")
+    _NO_SPACE_AFTER_OPENING = set("([«\"'-\u2014")
+    prev_rendered_tail = ""
+    for idx, tok in enumerate(tokens):
         if not tok:
             continue
         has_persian = any('\u0600' <= c <= '\u06FF' for c in tok)
@@ -291,9 +296,28 @@ def _render_bidi_line(p, text_line, font_name="Dubai", size_pt=10.5, bold=False,
             and (tok.strip().startswith('(') or tok.strip().startswith('['))
         )
         if (not has_persian and (re.search(r'[A-Za-z0-9→⇌⇄<>=≥≤≈≠×°µ·]', tok) or tok.startswith('('))) or is_math_expr:
-            add_r(p, " " + tok.strip() + " ", font_name=font_name, size_pt=size_pt, bold=bold, italic=italic, color_rgb=color_rgb, is_rtl=False)
+            core = tok.strip()
+            need_left = bool(
+                prev_rendered_tail
+                and not prev_rendered_tail[-1].isspace()
+                and prev_rendered_tail[-1] not in _NO_SPACE_AFTER_OPENING
+            )
+            next_non_empty = ""
+            for nxt in tokens[idx + 1:]:
+                if nxt:
+                    next_non_empty = nxt
+                    break
+            need_right = bool(
+                next_non_empty
+                and not next_non_empty[0].isspace()
+                and next_non_empty[0] not in _NO_SPACE_BEFORE_CLOSING
+            )
+            rendered = (" " if need_left else "") + core + (" " if need_right else "")
+            add_r(p, rendered, font_name=font_name, size_pt=size_pt, bold=bold, italic=italic, color_rgb=color_rgb, is_rtl=False)
+            prev_rendered_tail = rendered
         else:
             add_r(p, tok, font_name=font_name, size_pt=size_pt, bold=bold, italic=italic, color_rgb=color_rgb, is_rtl=True)
+            prev_rendered_tail = tok
 
 def add_bidi_text(p, text, font_name="Dubai", size_pt=10.5, bold=False, italic=False, color_rgb=(0x26, 0x26, 0x26)):
     """
@@ -827,7 +851,7 @@ def add_slide_box_from_json(doc, slide_data, img_path=None, table_data=None, ref
         set_p_rtl(bp, space_before=1.5, space_after=2, align_justify=True)
         if isinstance(b, dict):
             lead = clean_markdown_text(b.get("lead", "")).strip()
-            text = b.get("text", "")
+            text = b.get("text") or b.get("body") or ""
             if lead:
                 if not lead.endswith(":"):
                     lead += ":"
@@ -896,7 +920,7 @@ def add_slide_box_from_json(doc, slide_data, img_path=None, table_data=None, ref
     spoken_word_count = len(spoken_lecture_text.split())
     is_skip = bool(slide_data.get("is_skipped") or slide_data.get("unvoiced") or slide_data.get("skipped_by_professor"))
     needs_exp = bool(slide_data.get("needs_reference_expansion"))
-    should_suppress_ref = (spoken_word_count >= 60 and not is_skip and not needs_exp)
+    should_suppress_ref = (spoken_word_count >= REF_NOTE_SUPPRESSION_WORD_THRESHOLD and not is_skip and not needs_exp)
 
     if ref_note and not is_ceremonial and not should_suppress_ref:
         # Track 3: Separate, dedicated Reference Note Callout Box (OUTSIDE Slide Box table)

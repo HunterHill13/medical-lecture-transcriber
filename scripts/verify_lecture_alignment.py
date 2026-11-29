@@ -43,6 +43,9 @@ from text_utils import (
     extract_tokens,
     flatten_spoken_lecture,
     extract_timestamps,
+    PERSIAN_PHARMA_INTERVENTIONS,
+    normalize_for_matching,
+    _extract_table_texts,
     validate_cross_reference,
     extract_clinical_facts,
     compare_clinical_facts,
@@ -257,8 +260,60 @@ def build_transcript_segments(transcript_chunks: list) -> list[dict]:
                 seg_idx += 1
             continue
             
-        # Mode B: Automatic Text Segmentation based on headings and paragraph density
+        # Mode A (inline): Parse paragraph-level [MM:SS] or [HH:MM:SS] timestamps in chunk text
         text = ch.get("text", "")
+        inline_ts_re = re.compile(r'^\s*\[(\d{1,2}:\d{2}(?::\d{2})?)\]\s*(.*)$')
+        inline_blocks = []
+        cur_ts_sec = None
+        cur_ts_lines = []
+        for raw_l in text.splitlines():
+            stripped_l = raw_l.strip()
+            if not stripped_l:
+                continue
+            # Skip chunk header line like '[00:00:00 - 00:09:00] ...'
+            if re.match(r'^\[?\d{1,2}:\d{2}(?::\d{2})?\s*-\s*\d{1,2}:\d{2}(?::\d{2})?\]?', stripped_l):
+                continue
+            m_ts = inline_ts_re.match(stripped_l)
+            if m_ts:
+                if cur_ts_sec is not None and cur_ts_lines:
+                    inline_blocks.append((cur_ts_sec, "\n".join(cur_ts_lines)))
+                parsed_ts = parse_time_to_seconds(m_ts.group(1))
+                cur_ts_sec = parsed_ts if parsed_ts is not None else ch_st
+                cur_ts_lines = [m_ts.group(2).strip()] if m_ts.group(2).strip() else []
+            elif cur_ts_sec is not None:
+                cur_ts_lines.append(stripped_l)
+        if cur_ts_sec is not None and cur_ts_lines:
+            inline_blocks.append((cur_ts_sec, "\n".join(cur_ts_lines)))
+
+        if inline_blocks:
+            for idx_b, (raw_b_st, b_txt) in enumerate(inline_blocks):
+                origin_inferred = False
+                if ch_st > 0 and raw_b_st < (ch_st - 1.0) and raw_b_st <= (ch_dur + 60.0):
+                    s_st = ch_st + raw_b_st
+                    origin_inferred = True
+                else:
+                    s_st = raw_b_st
+                if idx_b + 1 < len(inline_blocks):
+                    nxt_raw = inline_blocks[idx_b + 1][0]
+                    nxt_st = (ch_st + nxt_raw) if (ch_st > 0 and nxt_raw < (ch_st - 1.0) and nxt_raw <= (ch_dur + 60.0)) else nxt_raw
+                    s_en = max(s_st + 1.0, nxt_st)
+                else:
+                    s_en = max(s_st + 1.0, ch_en)
+                segments.append({
+                    "segment_id": f"seg_{seg_idx:04d}",
+                    "file": ch.get("file", "unknown"),
+                    "start_sec": s_st,
+                    "end_sec": s_en,
+                    "text": b_txt,
+                    "tokens": extract_tokens(b_txt),
+                    "grounding_mode": "timestamped",
+                    "temporal_confidence": "inferred_chunk_relative" if origin_inferred else "exact",
+                    "origin_inferred": origin_inferred,
+                })
+                seg_idx += 1
+            continue
+
+        # Mode B: Automatic Text Segmentation based on headings and paragraph density
         raw_lines = [l.strip() for l in text.split("\n") if l.strip() and not l.startswith("[")]
         if not raw_lines:
             segments.append({
@@ -341,6 +396,22 @@ def check_redundant_slide_spoken_overlap(slide: dict) -> Optional[dict]:
         }
     return None
 
+def _flatten_slide_box_text(sl: dict) -> str:
+    """Flatten title_en, title_fa, bullets (lead+text/body), and table_data cells into a single string."""
+    if not isinstance(sl, dict):
+        return ""
+    parts = [str(sl.get("title_en", "") or ""), str(sl.get("title_fa", "") or "")]
+    for b in sl.get("bullets", []) or []:
+        if isinstance(b, dict):
+            parts.append(f"{b.get('lead', '')} {b.get('text') or b.get('body') or ''}")
+        elif isinstance(b, (list, tuple)):
+            parts.append(" ".join(str(x) for x in b))
+        else:
+            parts.append(str(b))
+    parts.extend(_extract_table_texts(sl.get("table_data")))
+    return " ".join(p for p in parts if p and str(p).strip())
+
+
 def evaluate_slide_level_grounding(translated_slides: list, transcript_chunks: list) -> tuple[list[dict], dict]:
     """
     Spatio-Temporal Grounding Engine:
@@ -406,17 +477,7 @@ def evaluate_slide_level_grounding(translated_slides: list, transcript_chunks: l
     slide_text_tokens_map = {}
     for sl in translated_slides:
         if isinstance(sl, dict) and sl.get("slide_number") is not None:
-            bullets = sl.get("bullets", [])
-            b_texts = []
-            for b in bullets:
-                if isinstance(b, dict):
-                    b_texts.append(b.get("lead", "") + " " + b.get("text", ""))
-                elif isinstance(b, (list, tuple)):
-                    b_texts.append(" ".join(str(x) for x in b))
-                else:
-                    b_texts.append(str(b))
-            s_full_text = str(sl.get("title_en", "")) + " " + str(sl.get("title_fa", "")) + " " + " ".join(b_texts)
-            slide_text_tokens_map[sl.get("slide_number")] = extract_tokens(s_full_text)
+            slide_text_tokens_map[sl.get("slide_number")] = extract_tokens(_flatten_slide_box_text(sl))
 
     prev_intervals = []
     prev_slide_start_sec = -1
@@ -607,7 +668,7 @@ def evaluate_slide_level_grounding(translated_slides: list, transcript_chunks: l
         slide_bullets_tokens = slide_text_tokens_map.get(num, set())
         slide_bullets_substantive = {t for t in slide_bullets_tokens if len(t) >= 3 or (len(t) >= 2 and any(c.isascii() and c.isalpha() for c in t))}
         
-        slide_text_for_facts = " ".join([b.get("lead", "") + " " + b.get("text", "") if isinstance(b, dict) else str(b) for b in s.get("bullets", [])])
+        slide_text_for_facts = _flatten_slide_box_text(s)
         slide_facts = extract_clinical_facts(slide_text_for_facts)
         
         # Clinical Facts Audit (dosages, lab values, percentages)
@@ -780,16 +841,54 @@ def evaluate_slide_level_grounding(translated_slides: list, transcript_chunks: l
             min_overlap = 4
             min_precision = 0.25
             
-        # Robust Grounding Pass Condition (closes min_overlap loophole on large slides)
+        # Robust Grounding Pass Condition (closes min_overlap loophole & enforces precision floor)
         if len(candidate_substantive) <= 3:
-            passed = len(overlap) >= 1 and (precision >= min_precision * 0.5 or recall_ratio >= 0.33)
+            passed = (
+                len(overlap) >= 1
+                and (is_subsumed_by_slide or precision >= 0.12)
+                and (precision >= min_precision * 0.5 or recall_ratio >= 0.33)
+            )
         else:
             passed = (
-                len(overlap) >= min_overlap and (
+                len(overlap) >= min_overlap
+                and (is_subsumed_by_slide or precision >= max(0.12, min_precision * 0.6))
+                and (
                     (precision >= min_precision and recall_ratio >= threshold * 0.7)
                     or recall_ratio >= threshold
                 )
             )
+
+        # Rule 12: Closed-World Track 1 Guard (UNGROUNDED_SPOKEN_CLINICAL_FACT)
+        if spoken_text and not is_subsumed_by_slide:
+            adj_texts = list(candidate_texts)
+            for seg in segments:
+                if max(seg["start_sec"], slide_start_sec - 60) <= min(seg["end_sec"], slide_end_sec + 60):
+                    adj_texts.append(seg.get("text", ""))
+            union_ground_text = " ".join(adj_texts) + " " + slide_text_for_facts
+            sp_facts = extract_clinical_facts(spoken_text)
+            gr_facts = extract_clinical_facts(union_ground_text)
+            ungrounded_dosages = sorted(sp_facts.get("dosages", set()) - gr_facts.get("dosages", set()))
+            ungrounded_labs = sorted(sp_facts.get("lab_values", set()) - gr_facts.get("lab_values", set()))
+            norm_sp_tokens = set(normalize_for_matching(spoken_text).split())
+            norm_gr_tokens = set(normalize_for_matching(union_ground_text).split())
+            ungrounded_drugs = sorted(
+                d for d in PERSIAN_PHARMA_INTERVENTIONS
+                if len(d) >= 4 and " " not in d and d in norm_sp_tokens and d not in norm_gr_tokens
+            )
+            ungrounded_items = ungrounded_dosages + ungrounded_labs + ungrounded_drugs
+            if ungrounded_items:
+                ug_sev = "error" if len(ungrounded_items) > 2 else "review_required"
+                issues.append({
+                    "type": "UNGROUNDED_SPOKEN_CLINICAL_FACT",
+                    "severity": ug_sev,
+                    "slide_number": num,
+                    "ungrounded_facts": ungrounded_items[:8],
+                    "message": (
+                        f"UNGROUNDED SPOKEN CLINICAL FACT at Slide {num}: spoken_lecture contains clinical facts/drugs "
+                        f"{ungrounded_items[:5]} not found in the matched audio window (±60s) or raw slide content."
+                    ),
+                    "remediation_action": f"Remove ungrounded drugs/dosages {ungrounded_items[:5]} from Slide {num} spoken_lecture unless explicitly stated in audio.",
+                })
             
         if passed:
             stats["passed_slides"] += 1
@@ -1130,7 +1229,7 @@ def main():
             if isinstance(s, dict):
                 for b in s.get("bullets", []):
                     if isinstance(b, dict):
-                        total_slide_tokens.update(extract_tokens(b.get("lead", "") + " " + b.get("text", "")))
+                        total_slide_tokens.update(extract_tokens(b.get("lead", "") + " " + (b.get("text") or b.get("body") or "")))
                     elif isinstance(b, (list, tuple)):
                         total_slide_tokens.update(extract_tokens(" ".join(str(x) for x in b)))
                     else:
@@ -1272,7 +1371,7 @@ def main():
                     sec_intervals.append((t_st, t_en))
 
     passed_cov, chunk_cov_ratio, uncovered_chunk_files, covered_chunks_count, evaluated_chunks_count, displaced_chunk_files = evaluate_chunk_coverage_gate(
-        transcript_chunks, sec_intervals or sec_times, total_lecture_tokens, min_chunk_duration=args.min_chunk_duration, threshold=CHUNK_COVERAGE_THRESHOLD,
+        transcript_chunks, sec_intervals or sec_times, total_covered_tokens, min_chunk_duration=args.min_chunk_duration, threshold=CHUNK_COVERAGE_THRESHOLD,
         strict=args.strict_drift, allow_review=getattr(args, 'allow_review', False), return_displaced=True
     )
     print(f"• Audio Chunk Coverage (> {args.min_chunk_duration}s): {covered_chunks_count}/{evaluated_chunks_count} ({chunk_cov_ratio*100:.1f}%)")
@@ -1471,17 +1570,33 @@ def main():
         HARD_FAIL_KEYWORDS = [
             "DUPLICATE SLIDE NUMBER",
             "TEMPORAL MONOTONICITY VIOLATION",
+            "CRITICAL TEMPORAL REGRESSION",
+            "CRITICAL CLINICAL FACT OMISSION",
+            "INEQUALITY POLARITY REVERSAL",
             "SCHEMA VALIDATION ERROR",
             "MALFORMED SLIDE SCHEMA",
             "NO TEMPORAL AUDIO EVIDENCE",
             "COUNT MISMATCH",
             "INDEX GAP",
             "UNSUPPORTED SLIDE BOX CONTENT",
-            "PHANTOM CONTENT HALLUCINATION"
+            "PHANTOM CONTENT HALLUCINATION",
         ]
+        HARD_FAIL_ERROR_TYPES = {
+            "DUPLICATE_SLIDE_NUMBER",
+            "SCHEMA_VALIDATION_ERROR",
+            "TEMPORAL_MONOTONICITY_REGRESSION",
+            "SLIDE_AUDIO_NO_TEMPORAL_EVIDENCE",
+            "CLINICAL_FACT_CRITICAL_OMISSION",
+            "INEQUALITY_POLARITY_REVERSAL",
+            "COUNT_MISMATCH",
+            "INDEX_GAP",
+            "UNSUPPORTED_SLIDE_BOX_CONTENT",
+            "PHANTOM_CONTENT_HALLUCINATION",
+        }
         hard_fails = [e for e in errors if any(kw in e.upper() for kw in HARD_FAIL_KEYWORDS)]
+        hard_fail_diags = [d for d in diagnostics.get("errors", []) if d.get("error_type") in HARD_FAIL_ERROR_TYPES]
 
-        if getattr(args, 'allow_review', False) and not hard_fails:
+        if getattr(args, 'allow_review', False) and not hard_fails and not hard_fail_diags:
             diagnostics["gate_status"] = "REVIEW_REQUIRED"
             print(f"\n⚠️  GATE STATUS: REVIEW_REQUIRED ({len(errors)} review-eligible issues detected).")
             print("   Proceeding with document generation because --allow-review was specified.")

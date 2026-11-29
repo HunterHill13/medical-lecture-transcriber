@@ -93,7 +93,7 @@ def render_box(cell, box_data):
     # Header
     p0 = cell.paragraphs[0]
     style_p(p0, space_before=4, space_after=4)
-    add_run(p0, box_data["header"], font_name="Calibri", size_pt=12, bold=True, color_rgb=(0x1F, 0x4E, 0x79))
+    add_run(p0, box_data["header"], font_name="Dubai", size_pt=12, bold=True, color_rgb=(0x1F, 0x4E, 0x79))
     
     # Sections
     for sec in box_data.get("sections", []):
@@ -101,7 +101,7 @@ def render_box(cell, box_data):
             sp = cell.add_paragraph()
             style_p(sp, space_before=4, space_after=2)
             title_color = tuple(sec.get("title_color", [14, 98, 81]))
-            add_run(sp, sec["title"], font_name="Calibri", size_pt=11, bold=True, color_rgb=title_color)
+            add_run(sp, sec["title"], font_name="Dubai", size_pt=11, bold=True, color_rgb=title_color)
         
         for item in sec.get("items", []):
             ip = cell.add_paragraph()
@@ -109,10 +109,10 @@ def render_box(cell, box_data):
             if isinstance(item, list) and len(item) == 2:
                 lead, body = item
                 lead_color = tuple(sec.get("lead_color", [26, 82, 118]))
-                add_run(ip, lead + " ", font_name="Calibri", size_pt=10.5, bold=True, color_rgb=lead_color)
-                add_run(ip, body, font_name="Calibri", size_pt=10.5, bold=False, color_rgb=(0x26, 0x26, 0x26))
+                add_run(ip, lead + " ", font_name="Dubai", size_pt=10.5, bold=True, color_rgb=lead_color)
+                add_run(ip, body, font_name="Dubai", size_pt=10.5, bold=False, color_rgb=(0x26, 0x26, 0x26))
             else:
-                add_run(ip, str(item), font_name="Calibri", size_pt=10.5, bold=False, color_rgb=(0x26, 0x26, 0x26))
+                add_run(ip, str(item), font_name="Dubai", size_pt=10.5, bold=False, color_rgb=(0x26, 0x26, 0x26))
 
 def extract_page_number(text):
     """Extracts slide or page number from English or Persian text:
